@@ -160,9 +160,11 @@ export async function refreshTokenActivity(client: ConvexHttpClient, secret: str
       if (!wallet(config.factory)) throw new Error("factory_unavailable");
       const factory = config.factory.toLowerCase() as Address;
       const phase = await cached(`${factory}:${token}:phase`, 60_000, async () => {
-        const p = await rpc.readContract({ address: factory, abi: FACTORY, functionName: "getLaunchedToken", args: [token] });
+        let p = await rpc.readContract({ address: factory, abi: FACTORY, functionName: "getLaunchedToken", args: [token] });
+        let actualFactory=factory;
+        if(!p.exists){p=await rpc.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token]});actualFactory=PONS_V3_FACTORY;}
         if (!p.exists || (p.phase !== 0 && p.phase !== 2)) throw new Error("token_migrating");
-        return p;
+        return {...p,factory:actualFactory};
       });
       type Event = { hash: Hash; index: number; block: bigint; amount: bigint; kind: "buy" | "sell"; actor?: string; pool: string };
       const events: Event[] = [];
@@ -174,8 +176,9 @@ export async function refreshTokenActivity(client: ConvexHttpClient, secret: str
         for (const log of buys) events.push({ hash: log.transactionHash, index: log.logIndex, block: log.blockNumber, amount: log.args.tokensOut, kind: "buy", actor: log.args.buyer, pool: phase.curve });
         for (const log of sells) events.push({ hash: log.transactionHash, index: log.logIndex, block: log.blockNumber, amount: log.args.tokensIn, kind: "sell", actor: log.args.seller, pool: phase.curve });
       } else {
-        const deps = await cached(`${factory}:pools`, 3_600_000, async () => {
-          const [hook, manager] = await Promise.all([rpc.readContract({ address: factory, abi: FACTORY, functionName: "memeHook" }), rpc.readContract({ address: factory, abi: FACTORY, functionName: "poolManager" })]);
+        const phaseFactory=phase.factory || factory;
+        const deps = await cached(isPonsV3Factory(phaseFactory)?`${phaseFactory}:${token}:pools`:`${factory}:pools`, 3_600_000, async () => {
+          const [hook, manager] = await Promise.all([isPonsV3Factory(phaseFactory)?rpc.readContract({address:phaseFactory,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token]}):rpc.readContract({ address: phaseFactory, abi: FACTORY, functionName: "memeHook" }), rpc.readContract({ address: phaseFactory, abi: FACTORY, functionName: "poolManager" })]);
           return { hook, manager };
         });
         const id = ponsV4PoolId(token, phase.pairToken, phase.poolFee, phase.tickSpacing, deps.hook);
@@ -329,3 +332,4 @@ export async function refreshTokenActivity(client: ConvexHttpClient, secret: str
   return { json: failures || !holders.length ? undefined : JSON.stringify({ holders, partial: baselineGood && !failures ? false : partial }),
     stateJson: JSON.stringify(state), observedAt: Date.now(), diagnostic: failures ? "holder_balance_read_failed" : partial ? "holder_history_incomplete" : undefined };
 }
+import { PONS_V3_FACTORY, ponsV3FactoryAbi, isPonsV3Factory } from "./pons-v3";

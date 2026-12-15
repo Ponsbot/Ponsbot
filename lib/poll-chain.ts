@@ -2,6 +2,7 @@ import { BaseError, ContractFunctionRevertedError, ContractFunctionZeroDataError
 import { geckoSharedFetch } from './gecko-shared';
 import { PollPreparationError } from './poll-diagnostics';
 import { DEFAULT_PONS_V2_FACTORY } from './pons-runtime-defaults';
+import { PONS_V3_FACTORY, ponsV3FactoryAbi } from './pons-v3';
 import { PONS_V2_LAUNCH_LOCKER } from './holder-tags';
 import { pollTokenIdentity } from './polls';
 export const pollTokenAbi = parseAbi(['function symbol() view returns(string)', 'function decimals() view returns(uint8)', 'function totalSupply() view returns(uint256)', 'function balanceOf(address) view returns(uint256)']);
@@ -42,7 +43,8 @@ export async function pollMetadata(address: string, suppliedToken: string, a: Po
 }
 export async function pollOfficial(token: string, wallet: string, hints: PollRightsHints, a: PollAnchor) {
   const rpc = pollRpc(), blockNumber = BigInt(a.block);
-  const p = await rpc.readContract({ address: (process.env.PONS_V2_FACTORY_ADDRESS || DEFAULT_PONS_V2_FACTORY) as Address, abi: factoryAbi, functionName: 'getLaunchedToken', args: [token as Address], blockNumber });
+  let p = await rpc.readContract({ address: (process.env.PONS_V2_FACTORY_ADDRESS || DEFAULT_PONS_V2_FACTORY) as Address, abi: factoryAbi, functionName: 'getLaunchedToken', args: [token as Address], blockNumber });
+  if(!p.exists)p=await rpc.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:'getLaunchedToken',args:[token as Address],blockNumber});
   const actor = wallet.toLowerCase();
   if (actor === zeroAddress) return false;
   if (!p.exists) {

@@ -1,7 +1,7 @@
 "use client";
 import { createContext, useContext } from "react";
 
-export const TokenMarketSnapshotContext = createContext<{ marketCapUsd?: number; graduated?: boolean }>({});
+export const TokenMarketSnapshotContext = createContext<{ marketCapUsd?: number; graduated?: boolean; protocolVersion?:2|3 }>({});
 
 export function TokenMarketCap({ badge = false }: { badge?: boolean }) {
   const { marketCapUsd } = useContext(TokenMarketSnapshotContext);
@@ -11,6 +11,6 @@ export function TokenMarketCap({ badge = false }: { badge?: boolean }) {
 }
 
 export function TokenGraduationBadge() {
-  const { graduated } = useContext(TokenMarketSnapshotContext);
-  return graduated ? <strong className="graduated-badge">Graduated</strong> : null;
+  const { graduated,protocolVersion } = useContext(TokenMarketSnapshotContext);
+  return graduated ? <strong className="graduated-badge">{protocolVersion===3?"Live":"Graduated"}</strong> : null;
 }

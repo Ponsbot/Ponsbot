@@ -1,5 +1,7 @@
+import { feeEnv } from "./pons-fee-stack";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { PONS_V3_FACTORY, isPonsV3Factory, ponsV3FactoryAbi, ponsPoolId, ponsV3LaunchValue, ponsV3OpeningMinimum } from "../pons-v3";
 import { retryFeeInspection, feeSnapshotIncludesReceipt } from "../fee-inspection-retry";
 import { CdpClient } from "@coinbase/cdp-sdk";
 import { createPublicClient, decodeEventLog, decodeFunctionData, encodeAbiParameters, encodeFunctionData, encodePacked, formatEther, formatUnits, keccak256, parseAbi, parseAbiParameters, parseEther, parseTransaction, parseUnits, recoverTransactionAddress, serializeTransaction, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex } from "viem";
@@ -25,6 +27,31 @@ import { creatorBurnVaultAbi } from "../creator-burn-policy";
 
 // Shared credentials and transport, invoked lazily by the layer signer. No API
 // endpoint accepts arbitrary calls through this internal context.
+export async function resolveAutomatedFeeStack(body: unknown): Promise<string|undefined> {
+  if(!body || typeof body!=="object")return undefined;
+  const r=body as Record<string,unknown>, factory=r.ponsFactoryAddress || r.ponsFactory;
+  if(typeof factory==="string")return factory;
+  if(r.protocolVersion===3)return PONS_V3_FACTORY;
+  if(typeof r.vaultAddress!=="string" || !/^0x[\da-fA-F]{40}$/.test(r.vaultAddress))return undefined;
+  if(r.vaultAddress.toLowerCase()===process.env.PONS_V3_AUTOMATED_FEE_VAULT_FACTORY_ADDRESS?.toLowerCase())return PONS_V3_FACTORY;
+  try{return await rpcClient().readContract({address:r.vaultAddress as Address,abi:parseAbi(["function ponsFactory() view returns(address)"]),functionName:"ponsFactory"});}
+  catch{return undefined;}
+}
+
+export async function ponsV3LaunchPreflight(input:unknown) {
+  const r=input as {ownerAddress?:string;pairToken?:string;launchConfigId?:string};
+  if(!r || !/^0x[\da-fA-F]{40}$/.test(r.ownerAddress||"") || !/^0x[\da-fA-F]{40}$/.test(r.pairToken||"") || !/^\d{1,20}$/.test(r.launchConfigId||""))throw new Error("Invalid V3 launch preflight");
+  const client=rpcClient(),pair=r.pairToken as Address;
+  const [allowed,approved,config]=await Promise.all([
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"canLaunch",args:[r.ownerAddress as Address]}),
+    pair===zeroAddress?true:client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"approvedPairTokens",args:[pair]}),
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchConfig",args:[BigInt(r.launchConfigId!)]}),
+  ]);
+  if(!approved)throw new Error("PONS_PAIR_NOT_APPROVED");
+  if(!allowed || !config[4])throw new Error("Pons launches are currently unavailable");
+  return {ready:true};
+}
+
 export function creatorBurnSignerContext() {
   return { client: rpcClient(), cdp: cdp(), role: automatedFeeAccount,
     executionAccess: assertAutomatedFeeExecutionAccess,
@@ -158,6 +185,7 @@ const ponsPairCache = new Map<string, { value: CachedPonsLaunch | null; expiresA
 let cdpClient: CdpClient | undefined;
 
 type CachedPonsLaunch = {
+  factory?: Address; hook?: Address;
   token: Address; curve: Address; deployer: Address; creatorFeeRecipient: Address; pairToken: Address;
   graduationThreshold: bigint; poolFee: number; tickSpacing: number; creatorTaxBps: number;
   buybackEnabled: boolean; phase: number; sweptQuote: bigint; sweptTokens: bigint; sweptAt: bigint; exists: boolean;
@@ -173,7 +201,7 @@ function cdp() {
 }
 
 function required(name: string) {
-  const value = process.env[name]?.trim();
+  const value = feeEnv[name]?.trim();
   if (!value) throw new Error(`${name} is not configured`);
   return value;
 }
@@ -192,18 +220,18 @@ function requiredAddress(name: string) {
 }
 
 function rpcClient() {
-  return createPublicClient({ transport: resilientRobinhoodHttp(process.env.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL) });
+  return createPublicClient({ transport: resilientRobinhoodHttp(feeEnv.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL) });
 }
 
 function manualAutomatedFeeAllowlist() {
-  if (process.env.AUTOMATED_FEE_MANUAL_TEST_ENABLED?.trim().toLowerCase() !== "true") {
+  if (feeEnv.AUTOMATED_FEE_MANUAL_TEST_ENABLED?.trim().toLowerCase() !== "true") {
     throw new Error("automated fee manual testing is disabled");
   }
-  if (process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true") {
+  if (feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true") {
     throw new Error("manual automated fee endpoints are unavailable while automatic processing is enabled");
   }
   const tokens = new Set(
-    (process.env.AUTOMATED_FEE_MANUAL_TEST_TOKEN_ADDRESSES ?? "")
+    (feeEnv.AUTOMATED_FEE_MANUAL_TEST_TOKEN_ADDRESSES ?? "")
       .split(",").map((value) => value.trim().toLowerCase()).filter(Boolean),
   );
   if (tokens.size === 0 || [...tokens].some((value) => !/^0x[a-f0-9]{40}$/.test(value))) {
@@ -231,8 +259,8 @@ export async function assertAutomatedFeeManualAccess(input: { vaultAddress?: str
 }
 
 export async function assertAutomatedFeeExecutionAccess(input: { vaultAddress?: string; tokenAddress?: string }) {
-  const productionEnabled = process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
-    && process.env.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true";
+  const productionEnabled = feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
+    && feeEnv.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true";
   if (!productionEnabled) return assertAutomatedFeeManualAccess(input);
 
   let token = input.tokenAddress?.toLowerCase();
@@ -253,13 +281,13 @@ export async function assertAutomatedFeeExecutionAccess(input: { vaultAddress?: 
 }
 
 function automatedFeeCapabilityEnabled(name: "AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED" | "AUTOMATED_FEE_EXISTING_LAUNCH_UPGRADE_ENABLED" | "AUTOMATED_FEE_BOT_COMMANDS_ENABLED") {
-  return process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
-    && process.env[name]?.trim().toLowerCase() === "true";
+  return feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
+    && feeEnv[name]?.trim().toLowerCase() === "true";
 }
 
 function automatedFeeRecoveryAccessConfigured() {
-  return Boolean(process.env.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim())
-    && /^0x[a-fA-F0-9]{40}$/.test(process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS?.trim() ?? "");
+  return Boolean(feeEnv.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim())
+    && /^0x[a-fA-F0-9]{40}$/.test(feeEnv.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS?.trim() ?? "");
 }
 
 export async function assertAutomatedFeeEnrollmentAccess(input: { tokenAddress: string; source: "new_launch" | "upgrade" }) {
@@ -294,13 +322,13 @@ export async function assertAutomatedFeeDeliveryAccess(input: { vaultAddress: st
 }
 
 export function assertAutomatedFeeEnrollmentProof(headers: Headers, path: string, vaultAddress: string, body: unknown) {
-  const productionEnabled = process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
+  const productionEnabled = feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
     && ["AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED", "AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED", "AUTOMATED_FEE_EXISTING_LAUNCH_UPGRADE_ENABLED", "AUTOMATED_FEE_BOT_COMMANDS_ENABLED"]
-      .some((name) => process.env[name]?.trim().toLowerCase() === "true");
+      .some((name) => feeEnv[name]?.trim().toLowerCase() === "true");
   // Once a shared proof secret is configured, it also protects recovery calls
   // made after a public capability switch is turned off. Manual testing keeps
   // its previous bearer-plus-allowlist behavior when no proof secret exists.
-  if (!productionEnabled && !process.env.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()) return;
+  if (!productionEnabled && !feeEnv.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()) return;
   const timestamp = headers.get("x-automated-fee-timestamp") ?? "";
   const supplied = headers.get("x-automated-fee-proof") ?? "";
   if (!/^\d{13}$/.test(timestamp) || Math.abs(Date.now() - Number(timestamp)) > 5 * 60_000 || !/^[a-f0-9]{64}$/.test(supplied)) {
@@ -376,7 +404,7 @@ function accountName(ownerReference: string) {
 }
 
 export function authorizeSigner(header: string | null) {
-  const expected = process.env.WALLET_SIGNER_TOKEN;
+  const expected = feeEnv.WALLET_SIGNER_TOKEN;
   const supplied = header?.startsWith("Bearer ") ? header.slice(7) : "";
   if (!expected || !supplied) return false;
   const left = Buffer.from(expected); const right = Buffer.from(supplied);
@@ -401,7 +429,7 @@ async function quoteAutomatedFeeV4(
   client: ReturnType<typeof rpcClient>, factory: Address, launch: CachedPonsLaunch,
   input: Address, output: Address, amountIn: bigint, routeHook?: Address,
 ) {
-  const hook = routeHook ?? await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
+  const hook = routeHook ?? launch.hook ?? await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
   const inputIsCurrency0 = BigInt(input) < BigInt(output);
   const poolKey = {
     currency0: inputIsCurrency0 ? input : output,
@@ -421,7 +449,7 @@ async function quoteAutomatedFeeV4(
 }
 
 function automatedFeeSlippageBps() {
-  const parsed = Number(process.env.AUTOMATED_FEE_QUOTE_SLIPPAGE_BPS ?? "300");
+  const parsed = Number(feeEnv.AUTOMATED_FEE_QUOTE_SLIPPAGE_BPS ?? "300");
   if (!Number.isInteger(parsed) || parsed < 50 || parsed > 1_000) {
     throw new Error("AUTOMATED_FEE_QUOTE_SLIPPAGE_BPS must be between 50 and 1000");
   }
@@ -574,26 +602,26 @@ export async function automatedFeeInfrastructureStatus() {
     "AUTOMATED_FEE_V3_ROUTER_ADDRESS", "AUTOMATED_FEE_V3_QUOTER_ADDRESS",
     "AUTOMATED_FEE_WETH_ADDRESS", "PONS_V2_FACTORY_ADDRESS", "PONSBOT_TOKEN_ADDRESS",
   ] as const;
-  const missingConfiguration: string[] = requiredAddressVariables.filter((name) => !process.env[name]?.trim());
+  const missingConfiguration: string[] = requiredAddressVariables.filter((name) => !feeEnv[name]?.trim());
   const invalidConfiguration: string[] = requiredAddressVariables.filter((name) => {
-    const value = process.env[name]?.trim();
+    const value = feeEnv[name]?.trim();
     return Boolean(value) && !/^0x[a-fA-F0-9]{40}$/.test(value!);
   });
   for (const name of [
     "AUTOMATED_FEE_QUOTE_CDP_ACCOUNT_NAME", "AUTOMATED_FEE_KEEPER_CDP_ACCOUNT_NAME",
     "AUTOMATED_FEE_ADMIN_CDP_ACCOUNT_NAME", "AUTOMATED_FEE_ENROLLMENT_SECRET",
   ] as const) {
-    if (!process.env[name]?.trim()) missingConfiguration.push(name);
+    if (!feeEnv[name]?.trim()) missingConfiguration.push(name);
   }
-  if (process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true") {
+  if (feeEnv.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true") {
     for (const name of [
       "CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS",
       "CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_ADDRESS",
       "CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_CODE_HASH",
       "CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_CODE_HASH",
-    ] as const) if (!process.env[name]?.trim()) missingConfiguration.push(name);
+    ] as const) if (!feeEnv[name]?.trim()) missingConfiguration.push(name);
     for (const name of ["CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS", "CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_ADDRESS"] as const) {
-      const value = process.env[name]?.trim();
+      const value = feeEnv[name]?.trim();
       if (value && !/^0x[a-fA-F0-9]{40}$/.test(value)) invalidConfiguration.push(name);
     }
   }
@@ -604,11 +632,11 @@ export async function automatedFeeInfrastructureStatus() {
       missingConfiguration,
       invalidConfiguration,
       processingEnabled: null,
-      productionRequested: process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
-      processingRequested: process.env.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
+      productionRequested: feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
+      processingRequested: feeEnv.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
       balancesWei: {}, contractCode: {}, allContractsDeployed: false,
       controlMatches: false, factoryMatches: false,
-      enrollmentProofConfigured: Boolean(process.env.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()),
+      enrollmentProofConfigured: Boolean(feeEnv.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()),
       routes: [], allRoutesReady: false,
     };
   }
@@ -670,12 +698,12 @@ export async function automatedFeeInfrastructureStatus() {
   return {
     chainId, processingEnabled, configurationValid: true,
     missingConfiguration: [], invalidConfiguration: [],
-    productionRequested: process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
-    processingRequested: process.env.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
+    productionRequested: feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
+    processingRequested: feeEnv.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
     balancesWei: { admin: adminBalance.toString(), keeper: keeperBalance.toString(), quoteAuthorizer: quoteAuthorizerBalance.toString(), guardian: guardianBalance.toString() },
     contractCode: Object.fromEntries(contractCode), allContractsDeployed: contractCode.every(([, present]) => present),
     controlMatches, factoryMatches, factoryFeeEscrow: factoryState[3], currentPonsFeeEscrow,
-    enrollmentProofConfigured: Boolean(process.env.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()),
+    enrollmentProofConfigured: Boolean(feeEnv.AUTOMATED_FEE_ENROLLMENT_SECRET?.trim()),
     routes, allRoutesReady: routes.every((route) => route.matches),
   };
 }
@@ -718,7 +746,8 @@ export async function authorizeAutomatedFeeQuote(request: AutomatedFeeQuoteReque
   // unbounded spend. Output minima remain based on the observed amount.
   const maxBuybackAmount = quotedBuybackAmount * 15_000n / 10_000n + 1n;
   const ponsbot = configuredAddress("PONSBOT_TOKEN_ADDRESS", "0xB1E9b822b81bbbdab375F7f4D86e44fA04d12b07");
-  const ponsbotLaunch = await client.readContract({ address: ponsFactory, abi: ponsFactoryAbi, functionName: "getLaunchedToken", args: [ponsbot] });
+  const ponsbotFactory=process.env.PONS_V2_FACTORY_ADDRESS as Address;
+  const ponsbotLaunch = await client.readContract({ address: ponsbotFactory, abi: ponsFactoryAbi, functionName: "getLaunchedToken", args: [ponsbot] });
   if (!ponsbotLaunch.exists || ponsbotLaunch.phase !== 2 || ponsbotLaunch.pairToken !== zeroAddress) {
     throw new Error("canonical PONSBOT graduated pool is unavailable");
   }
@@ -759,7 +788,7 @@ export async function authorizeAutomatedFeeQuote(request: AutomatedFeeQuoteReque
     if (nativeForPonsbot === 0n) throw new Error("paired automated fee quote is below minimum output");
     routeData = encodeAbiParameters(parseAbiParameters("uint256 minNativeOut"), [nativeForPonsbot]);
   }
-  const quotedPonsbot = await quoteAutomatedFeeV4(client, ponsFactory, ponsbotLaunch, zeroAddress, ponsbot, nativeForPonsbot);
+  const quotedPonsbot = await quoteAutomatedFeeV4(client, ponsbotFactory, ponsbotLaunch, zeroAddress, ponsbot, nativeForPonsbot);
   const minPonsbotOut = quotedPonsbot * BigInt(10_000 - slippageBps) / 10_000n;
   if (minPonsbotOut === 0n) throw new Error("automated PONSBOT quote is below minimum output");
   const minSweepBuybackTokensOut = 0n;
@@ -1061,7 +1090,7 @@ async function creatorLayerControllerCall(vault: Address, operation: AutomatedFe
 }
 
 export async function prepareAutomatedFeeControllerTransaction(request: AutomatedFeeControllerTransactionRequest) {
-  if(request.operation.type==="percentage"&&process.env.CREATOR_SELF_BUYBACK_ENABLED!=="true")throw new Error("CREATOR_BURN_DISABLED");
+  if(request.operation.type==="percentage"&&feeEnv.CREATOR_SELF_BUYBACK_ENABLED!=="true")throw new Error("CREATOR_BURN_DISABLED");
   await requireWalletNativeGas(request.expectedAddress);
   await assertAutomatedFeeControllerAccess({ vaultAddress: request.vaultAddress });
   const expected = await provisionWallet(request.ownerReference);
@@ -1439,7 +1468,7 @@ async function configuredFreeLaunchSponsorAccount() {
 }
 
 async function freeLaunchSponsorAccount() {
-  if (process.env.FREE_LAUNCH_SPONSOR_ENABLED?.trim().toLowerCase() !== "true") {
+  if (feeEnv.FREE_LAUNCH_SPONSOR_ENABLED?.trim().toLowerCase() !== "true") {
     throw new Error("free launch sponsorship is disabled");
   }
   return configuredFreeLaunchSponsorAccount();
@@ -1486,7 +1515,7 @@ export async function sponsorFreeLaunch(input: { idempotencyKey: string; recipie
     idempotencyKey: `free-launch:${input.idempotencyKey}`,
   });
   const localHash = keccak256(signature);
-  const primaryUrl = process.env.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL;
+  const primaryUrl = feeEnv.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL;
   const primary = rpcClientFor(primaryUrl);
   let hash: Hex | undefined;
   try {
@@ -1701,15 +1730,21 @@ async function resolveActivePonsCurve(token: Address, factory: Address, fresh = 
       }
     }
   }
-  const launched = await rpcClient().readContract({
+  let launched = await rpcClient().readContract({
     address: factory, abi: ponsFactoryAbi, functionName: "getLaunchedToken", args: [token],
   });
+  let actualFactory=factory;
+  if(!launched.exists && !isPonsV3Factory(factory)) {
+    launched=await rpcClient().readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token]});
+    actualFactory=PONS_V3_FACTORY;
+  }
   if (!launched.exists) {
     if (fresh) return undefined;
     ponsPairCache.set(key, { value: null, expiresAt: Date.now() + 10_000 });
     return undefined;
   }
-  const value: CachedPonsLaunch = { ...launched };
+  const value: CachedPonsLaunch = { ...launched, factory:actualFactory,
+    ...(isPonsV3Factory(actualFactory)?{hook:await rpcClient().readContract({address:actualFactory,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token]})}:{}) };
   // Fee ownership is mutable. Fee workflows request a fresh read and must not
   // rely on or extend the long-lived cache used for immutable pair routing.
   if (fresh) return value;
@@ -1730,6 +1765,8 @@ function restoreCachedPonsLaunch(value: Record<string, unknown>): CachedPonsLaun
   if (typeof value.buybackEnabled !== "boolean" || value.exists !== true) return undefined;
   return {
     token: value.token as Address, curve: value.curve as Address, deployer: value.deployer as Address,
+    ...(typeof value.factory==="string" && /^0x[\da-fA-F]{40}$/.test(value.factory)?{factory:value.factory as Address}:{}),
+    ...(typeof value.hook==="string" && /^0x[\da-fA-F]{40}$/.test(value.hook)?{hook:value.hook as Address}:{}),
     creatorFeeRecipient: value.creatorFeeRecipient as Address, pairToken: value.pairToken as Address,
     graduationThreshold: BigInt(value.graduationThreshold as string), poolFee: Number(value.poolFee),
     tickSpacing: Number(value.tickSpacing), creatorTaxBps: Number(value.creatorTaxBps),
@@ -1795,13 +1832,13 @@ function encodeV4ExactInput(poolKey: V4PoolKey, zeroForOne: boolean, amountIn: b
 }
 
 async function prepareGraduatedPonsV4Buy(request: ExecutionRequest, owner: Address, token: Address, launched: {
-  pairToken: Address; poolFee: number; tickSpacing: number;
+  pairToken: Address; poolFee: number; tickSpacing: number; hook?: Address;
 }, amountIn: bigint, slippageBps: number, factory: Address, infrastructure: {
   quoter: Address; router: Address; permit2: Address;
 }) {
   const client = rpcClient();
   const pair = launched.pairToken;
-  const hook = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
+  const hook = (launched as {hook?:Address}).hook ?? await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
   const tokenIsCurrency0 = BigInt(token) < BigInt(pair);
   const currency0 = tokenIsCurrency0 ? token : pair;
   const currency1 = tokenIsCurrency0 ? pair : token;
@@ -2024,7 +2061,7 @@ export async function quoteLiquidityPurchase(owner: Address, token: Address, min
   const router = "0xcaf681a66d020601342297493863e78c959e5cb2" as Address;
   const universal = "0x8876789976decbfcbbbe364623c63652db8c0904" as Address;
   const v4quoter = "0x8dc178efb8111bb0973dd9d722ebeff267c98f94" as Address;
-  const factory = (process.env.PONS_V2_FACTORY_ADDRESS || "0x7ed598bcef8bd9edd8c97a195c6d13f40801ec7e") as Address;
+  const factory = (feeEnv.PONS_V2_FACTORY_ADDRESS || "0x7ed598bcef8bd9edd8c97a195c6d13f40801ec7e") as Address;
   const permit2 = "0x000000000022d473030f116ddee9f6b43ac78ba3" as Address;
   const call = (to: Address, data: Hex, value = 0n, purpose = "funding_buy"): LiquidityTransaction => ({ to, data, value: value.toString(), purpose });
   const inputFor = async (quote: (amount: bigint) => Promise<bigint>, seed: bigint) => {
@@ -2200,7 +2237,7 @@ async function tokenAmount(address: Address, owner: Address, amount: string, uni
 }
 
 async function ponsDenominatedSellTokenAmount(token: Address, owner: Address, amount: string, unit: "usd" | "eth", launched: {
-  curve: Address; pairToken: Address; phase: number; poolFee: number; tickSpacing: number;
+  curve: Address; pairToken: Address; phase: number; poolFee: number; tickSpacing: number; hook?: Address;
 }, factory: Address, infrastructure: { weth: Address; v3Quoter: Address; v4Quoter: Address }) {
   const client = rpcClient();
   const ethAmount = unit === "usd" ? await checkedUsdToEthWei(amount) : parseEther(amount);
@@ -2216,7 +2253,7 @@ async function ponsDenominatedSellTokenAmount(token: Address, owner: Address, am
     return quote.result;
   }
   if (launched.phase !== 2) throw new Error("this Pons V2 token is still finalizing its Uniswap V4 pool");
-  const hook = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
+  const hook = launched.hook ?? await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
   const tokenIsCurrency0 = BigInt(token) < BigInt(launched.pairToken);
   const poolKey = { currency0: tokenIsCurrency0 ? token : launched.pairToken, currency1: tokenIsCurrency0 ? launched.pairToken : token, fee: launched.poolFee, tickSpacing: launched.tickSpacing, hooks: hook };
   const quote = await client.simulateContract({ address: infrastructure.v4Quoter, abi: v4QuoterAbi, functionName: "quoteExactInputSingle", args: [{ poolKey, zeroForOne: !tokenIsCurrency0, exactAmount: quoteAmount, hookData: "0x" }] });
@@ -2373,7 +2410,7 @@ export async function tokenValueAtBlock(token: Address, amount: string, blockNum
 }
 
 async function prepareGraduatedPonsV4Sell(request: ExecutionRequest, owner: Address, token: Address, launched: {
-  pairToken: Address; poolFee: number; tickSpacing: number;
+  pairToken: Address; poolFee: number; tickSpacing: number; hook?: Address;
 }, amount: bigint, slippageBps: number, factory: Address, infrastructure: {
   quoter: Address; router: Address; permit2: Address;
 }) {
@@ -2382,7 +2419,7 @@ async function prepareGraduatedPonsV4Sell(request: ExecutionRequest, owner: Addr
   if (tokenAllowance < amount) {
     return prepareApproval(request, token, infrastructure.permit2, amount, "permit2-approval");
   }
-  const hook = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
+  const hook = launched.hook ?? await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
   const pair = launched.pairToken;
   const tokenIsCurrency0 = BigInt(token) < BigInt(pair);
   const poolKey = {
@@ -2438,6 +2475,22 @@ async function vanityLaunchSalt(
   operation: Extract<ExecutionRequest["operation"], { type: "pons_v2_launch" | "pons_v2_launch_and_buy" }>,
   factory: Address, owner: Address, pairToken: Address,
 ) {
+  if (isPonsV3Factory(factory)) {
+    const salt = (operation.preparedSalt || launchSalt(request)) as Hex;
+    const [terms, fee] = await Promise.all([
+      client.readContract({address: factory, abi: ponsV3FactoryAbi, functionName:"previewLaunchEconomics",args:[BigInt(operation.launchConfigId),pairToken]}),
+      client.readContract({address: factory, abi: ponsV3FactoryAbi, functionName:"launchFee"}),
+    ]);
+    const result = await client.simulateContract({account:owner,address:factory,abi:ponsV3FactoryAbi,functionName:"launchTokenInstant",
+      args:[{name:operation.name,symbol:operation.symbol,logo:operation.imageUri,description:operation.description,
+        socials:{...operation.socials,discord:"",farcaster:""},creatorFeeRecipient:operation.creatorFeeRecipient as Address,
+        creatorTaxBps:0,buybackEnabled:false,expectedEconomics:terms,salt},BigInt(operation.launchConfigId),pairToken,0n,0n],
+      value:fee,stateOverride:[{address:owner,balance:fee+parseEther("100")}],
+    });
+    if (operation.predictedTokenAddress && result.result[0].toLowerCase()!==operation.predictedTokenAddress.toLowerCase())
+      throw new Error("Persisted V3 launch prediction changed");
+    return {salt,tokenAddress:result.result[0],curveAddress:zeroAddress};
+  }
   const configId = BigInt(operation.launchConfigId);
   const [config, feeEscrow, buybackVault, deployer, memeHook] = await Promise.all([
     client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "getLaunchConfig", args: [configId] }),
@@ -2531,6 +2584,7 @@ export async function feeClaimPlan(
         if (!includeClaimableState || !specificTokenAddress) {
           if (launch.pairToken !== zeroAddress) return undefined;
         } else if (token.toLowerCase() !== specificTokenAddress.toLowerCase()) return undefined;
+        if(isPonsV3Factory(launch.factory))return undefined;
         return await curveSweepIsEmpty(client, launch.curve) ? undefined : launch;
       }),
     );
@@ -2546,7 +2600,8 @@ export async function feeClaimPlan(
     }
   }
   if (!includeClaimableState) return { tokenAddresses: eligible };
-  const escrow = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "feeEscrow" });
+  const specificLaunch=specificTokenAddress?await resolveActivePonsCurve(specificTokenAddress,factory,true):undefined;
+  const escrow = await client.readContract({ address: specificLaunch?.factory || factory, abi: ponsFactoryAbi, functionName: "feeEscrow" });
   let specificPairToken: Address | undefined;
   let escrowBalance: bigint;
   if (specificTokenAddress) {
@@ -2618,6 +2673,8 @@ async function preparePonsLaunch(
   operation: PonsLaunchOperation,
   fundingEstimateOnly = false,
 ): Promise<PreparedPonsLaunch | FreeLaunchFundingEstimate> {
+  if (isPonsV3Factory(operation.factoryAddress)) return preparePonsV3Launch(request, operation, fundingEstimateOnly);
+  if (operation.protocolVersion === 3) throw new Error("V3 launch factory mismatch");
   const client = rpcClient();
   const factory = operation.factoryAddress as Address;
   const router = operation.launchAndBuyRouter as Address;
@@ -2705,6 +2762,47 @@ async function preparePonsLaunch(
     devBuyWei: nativePair ? quoteIn.toString() : "0",
     devBuySucceeded: true,
   };
+}
+
+async function preparePonsV3Launch(request: ExecutionRequest, operation: PonsLaunchOperation, estimateOnly: boolean): Promise<PreparedPonsLaunch | FreeLaunchFundingEstimate> {
+  const client=rpcClient(), owner=request.expectedFrom as Address, factory=PONS_V3_FACTORY;
+  const pair=operation.pairToken as Address, configId=BigInt(operation.launchConfigId);
+  const [allowed, approved, config, terms, fee]=await Promise.all([
+    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"canLaunch",args:[owner]}),
+    pair===zeroAddress ? true : client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"approvedPairTokens",args:[pair]}),
+    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"getLaunchConfig",args:[configId]}),
+    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"previewLaunchEconomics",args:[configId,pair]}),
+    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"launchFee"}),
+  ]);
+  if (!allowed || !config[4]) throw new Error("Pons launches are currently unavailable");
+  if (!approved) throw new Error("Pons does not support this pairing asset");
+  let quote=0n, supply=config[0], tick=config[3];
+  if (pair!==zeroAddress) {const economics=await client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"pairTokenEconomics",args:[pair]}); supply=economics[2];tick=economics[1];}
+  if (operation.devBuy) {
+    if(pair===zeroAddress) {
+      if(operation.devBuy.unit==="pair") throw new Error("An ETH opening buy must use ETH or USD");
+      quote=operation.devBuy.unit==="usd" ? await checkedUsdToEthWei(operation.devBuy.amount) : parseEther(operation.devBuy.amount);
+    } else {
+      const metadata=await tokenMetadata(pair);
+      if(operation.devBuy.unit==="eth") throw new Error("A paired opening buy must use the paired asset or USD");
+      quote=operation.devBuy.unit==="usd" ? (await bestV3Route(operation.wethAddress as Address,pair,operation.quoterAddress as Address,await checkedUsdToEthWei(operation.devBuy.amount))).amountOut : parseUnits(operation.devBuy.amount,metadata.decimals);
+      const allowance=await client.readContract({address:pair,abi:tokenAbi,functionName:"allowance",args:[owner,factory]});
+      if(allowance<quote) {if(estimateOnly)throw new Error("Paired asset approval is required");return prepareApproval(request,pair,factory,quote,"v3-launch-approval");}
+    }
+  }
+  const prediction=await vanityLaunchSalt(client,request,operation,factory,owner,pair);
+  const params={name:operation.name,symbol:operation.symbol,logo:operation.imageUri,description:operation.description,
+    socials:{...operation.socials,discord:"",farcaster:""},creatorFeeRecipient:operation.creatorFeeRecipient as Address,
+    creatorTaxBps:0,buybackEnabled:false,expectedEconomics:terms,salt:prediction.salt};
+  const minimum=ponsV3OpeningMinimum(supply,tick,quote),value=ponsV3LaunchValue(fee,pair,quote);
+  const args=[params,configId,pair,quote,minimum] as const;
+  const simulation=await client.simulateContract({account:owner,address:factory,abi:ponsV3FactoryAbi,functionName:"launchTokenInstant",args,value,
+    stateOverride:[{address:owner,balance:value+parseEther("100")}],});
+  if(simulation.result[0].toLowerCase()!==prediction.tokenAddress.toLowerCase())throw new Error("V3 launch prediction mismatch");
+  const data=encodeFunctionData({abi:ponsV3FactoryAbi,functionName:"launchTokenInstant",args});
+  if(estimateOnly)return estimateFreeLaunchGrant(client,owner,factory,data,value,fee);
+  const prepared=await prepareSigned(request,factory,data,value,undefined,fee).catch(error=>{throw includeLaunchFeeInGasError(error,fee);});
+  return {...prepared,tokenAddress:simulation.result[0],poolAddress:zeroAddress,devBuyWei:pair===zeroAddress?quote.toString():"0",devBuySucceeded:quote>0n};
 }
 
 async function estimateFreeLaunchGrant(
@@ -2820,7 +2918,7 @@ export async function executeTransaction(request: ExecutionRequest) {
           });
         } else if (pons.phase === 2) {
           const client = rpcClient();
-          const hook = await client.readContract({ address: operation.ponsFactoryAddress as Address, abi: ponsFactoryAbi, functionName: "memeHook" });
+          const hook = pons.hook ?? await client.readContract({ address: operation.ponsFactoryAddress as Address, abi: ponsFactoryAbi, functionName: "memeHook" });
           const tokenIsCurrency0 = BigInt(resolved.address) < BigInt(pons.pairToken);
           const poolKey = { currency0: tokenIsCurrency0 ? resolved.address : pons.pairToken, currency1: tokenIsCurrency0 ? pons.pairToken : resolved.address, fee: pons.poolFee, tickSpacing: pons.tickSpacing, hooks: hook };
           quoteIn = await inputForTokenTarget(desiredTokens, seed, async (amountIn) => {
@@ -2952,16 +3050,16 @@ export async function executeTransaction(request: ExecutionRequest) {
     return prepareSigned(request, factory, encodeFunctionData({ abi: holderDistributorFactoryAbi, functionName: "createFor", args: [operation.token as Address] }), 0n);
   }
   if (operation.type === "pons_v2_transfer_creator_fee_recipient") {
-    const factory = operation.factoryAddress as Address;
-    const launched = await rpcClient().readContract({ address: factory, abi: ponsFactoryAbi, functionName: "getLaunchedToken", args: [operation.token as Address] });
-    if (!launched.exists || launched.creatorFeeRecipient.toLowerCase() !== owner.toLowerCase()) throw new Error("wallet is not the current creator fee recipient");
+    const launched = await resolveActivePonsCurve(operation.token as Address,operation.factoryAddress as Address,true);
+    const factory=launched?.factory || operation.factoryAddress as Address;
+    if (!launched?.exists || launched.creatorFeeRecipient.toLowerCase() !== owner.toLowerCase()) throw new Error("wallet is not the current creator fee recipient");
     await rpcClient().simulateContract({ account: owner, address: factory, abi: ponsFactoryAbi, functionName: "transferCreatorFeeRecipient", args: [operation.token as Address, operation.newRecipient as Address] });
     return prepareSigned(request, factory, encodeFunctionData({ abi: ponsFactoryAbi, functionName: "transferCreatorFeeRecipient", args: [operation.token as Address, operation.newRecipient as Address] }), 0n);
   }
   if (operation.type === "pons_v2_claim_fees") {
     const client = rpcClient();
     const factory = operation.factoryAddress as Address;
-    const escrow = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "feeEscrow" });
+    let claimFactory=factory;
     let pairToken: Address = zeroAddress;
     if (operation.token) {
       const resolved = await resolveToken(operation.token);
@@ -2971,7 +3069,9 @@ export async function executeTransaction(request: ExecutionRequest) {
       // A former recipient may still withdraw amounts credited before rights
       // were reassigned, even though it may no longer sweep new curve fees.
       pairToken = launched.pairToken;
+      claimFactory=launched.factory || factory;
     }
+    const escrow = await client.readContract({address:claimFactory,abi:ponsFactoryAbi,functionName:"feeEscrow"});
     if (pairToken === zeroAddress) {
       const balance = await client.readContract({ address: escrow, abi: feeEscrowAbi, functionName: "balanceOf", args: [owner] });
       if (balance === 0n) throw new Error("no claimable creator fees are available in ETH");
@@ -2999,6 +3099,7 @@ export async function executeTransaction(request: ExecutionRequest) {
     const launched = await resolveActivePonsCurve(resolved.address, factory, true);
     if (!launched) throw new Error("no completed Pons launch was found for that token");
     if (launched.creatorFeeRecipient.toLowerCase() !== owner.toLowerCase()) throw new Error("wallet is not the launch creator fee beneficiary");
+    if(isPonsV3Factory(launched.factory))throw new Error("nothing to sweep");
     // Also recheck specific-token claims and plans persisted before this guard.
     // The parent treats this as an unsubmitted no-op and still claims escrow.
     if (await curveSweepIsEmpty(rpcClient(), launched.curve)) throw new Error("nothing to sweep");
@@ -3021,7 +3122,7 @@ export async function broadcastTransaction(request: BroadcastRequest) {
   if ((parsed.value || 0n).toString() !== request.expectedValueWei) throw new Error("signed transaction value mismatch");
   const localHash = keccak256(signed);
   if (localHash.toLowerCase() !== request.transactionHash.toLowerCase()) throw new Error("signed transaction hash mismatch");
-  const primaryUrl = process.env.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL;
+  const primaryUrl = feeEnv.ROBINHOOD_RPC_URL || PUBLIC_ROBINHOOD_RPC_URL;
   const primaryClient = rpcClientFor(primaryUrl);
   let transactionHash: Hex | undefined;
   let primaryError: unknown;
@@ -3078,14 +3179,37 @@ export async function transactionStatus(request: TransactionStatusRequest) {
   }
   const result: {
       transactionHash: string; status: "confirmed" | "reverted"; blockNumber: string; valueWei: string;
-      tokenAddress?: string; poolAddress?: string; devBuySucceeded?: boolean; claimedDisplay?: string;
+      tokenAddress?: string; poolAddress?: string; positionId?: string; poolId?: string; protocolVersion?: number; devBuySucceeded?: boolean; claimedDisplay?: string;
       tradeOutputDisplay?: string; tradeOutputTokenAddress?: string; involvedPairTokenAddress?: string;
   } = {
       transactionHash: request.transactionHash,
       status: receipt.status === "success" ? "confirmed" as const : "reverted" as const,
       blockNumber: receipt.blockNumber.toString(), valueWei: request.expectedValueWei,
     };
-  if (receipt.status === "success" && request.operationType.startsWith("pons_v2_launch")) {
+  if (receipt.status === "success" && request.operationType.startsWith("pons_v2_launch") && isPonsV3Factory(request.expectedFactory || request.expectedTo)) {
+    if (!isPonsV3Factory(transaction.to)) throw new Error("V3 launch transaction destination mismatch");
+    const call=decodeFunctionData({abi:ponsV3FactoryAbi,data:transaction.input});
+    if(call.functionName!=="launchTokenInstant")throw new Error("Unexpected V3 launch method");
+    const [params,,pair,buyQuote,minimum]=call.args;
+    const event=receipt.logs.filter(log=>isPonsV3Factory(log.address)).flatMap(log=>{
+      try {const decoded=decodeEventLog({abi:ponsV3FactoryAbi,data:log.data,topics:log.topics});return decoded.eventName==="TokenLaunchedInstant"?[decoded.args]:[];}catch{return [];}
+    });
+    if(event.length!==1 || event[0].deployer.toLowerCase()!==request.expectedFrom.toLowerCase() || event[0].pairToken.toLowerCase()!==pair.toLowerCase())throw new Error("V3 launch event mismatch");
+    const token=event[0].token;
+    const launched=await client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token],blockNumber:receipt.blockNumber});
+    if(!launched.exists || launched.curve!==zeroAddress || launched.creatorFeeRecipient.toLowerCase()!==params.creatorFeeRecipient.toLowerCase()
+      || (request.expectedCreatorFeeRecipient && launched.creatorFeeRecipient.toLowerCase()!==request.expectedCreatorFeeRecipient.toLowerCase()))throw new Error("V3 creator fee recipient mismatch");
+    const hook=await client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token],blockNumber:receipt.blockNumber});
+    result.tokenAddress=token;result.poolAddress=zeroAddress;result.positionId=event[0].positionId.toString();result.protocolVersion=3;
+    result.poolId=ponsPoolId(token,pair,launched.poolFee,launched.tickSpacing,hook);
+    const transferAbi=parseAbi(["event Transfer(address indexed from,address indexed to,uint256 value)"]);
+    let received=0n;
+    for(const log of receipt.logs) {if(log.address.toLowerCase()!==token.toLowerCase())continue;try{const transfer=decodeEventLog({abi:transferAbi,data:log.data,topics:log.topics});if(transfer.args.to.toLowerCase()===request.expectedFrom.toLowerCase())received+=transfer.args.value;}catch{/* Other token events. */}}
+    if(buyQuote>0n && (received===0n || received<minimum))throw new Error("V3 opening buy was not verified");
+    if(request.operationType==="pons_v2_launch_and_buy" && buyQuote===0n)throw new Error("V3 opening buy is missing");
+    result.devBuySucceeded=buyQuote>0n;
+    if(received>0n){const metadata=await tokenMetadata(token);result.tradeOutputDisplay=`${trimDecimal(formatUnits(received,metadata.decimals))} ${metadata.symbol}`;result.tradeOutputTokenAddress=token;}
+  } else if (receipt.status === "success" && request.operationType.startsWith("pons_v2_launch")) {
       const factory = (request.expectedFactory || (request.operationType === "pons_v2_launch" ? request.expectedTo : "")).toLowerCase();
       if (!factory) throw new Error("expected Pons factory is missing from receipt verification");
       let verifiedOpeningBuy = false;

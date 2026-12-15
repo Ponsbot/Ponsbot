@@ -1,3 +1,4 @@
+import { feeEnv } from "./pons-fee-stack";
 import { z } from "zod";
 import {
   decodeFunctionData,
@@ -75,13 +76,13 @@ const tokenAbi = parseAbi([
 ]);
 const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 function configured(name: string): Address {
-  const v = process.env[name]?.trim();
+  const v = feeEnv[name]?.trim();
   if (!v || !isAddress(v, { strict: false }))
     throw new Error(`CREATOR_BURN_CONFIGURATION:${name}`);
   return v as Address;
 }
 function enabled() {
-  if (process.env.CREATOR_SELF_BUYBACK_ENABLED !== "true")
+  if (feeEnv.CREATOR_SELF_BUYBACK_ENABLED !== "true")
     throw new Error("CREATOR_BURN_DISABLED");
 }
 
@@ -104,7 +105,7 @@ export async function inspectCreatorBurn(
       factoryHashName: "CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_CODE_HASH",
       executorHashName: "CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_CODE_HASH",
     },
-  ].filter((entry) => process.env[entry.factoryName]?.trim());
+  ].filter((entry) => feeEnv[entry.factoryName]?.trim());
   if (!registryConfigurations.length) {
     if (candidate) throw new Error("CREATOR_BURN_NOT_CONFIGURED");
     return null;
@@ -141,7 +142,7 @@ export async function inspectCreatorBurn(
     [executor, selected.executorHashName],
   ] as const) {
     const code = await client.getCode({ address: a, blockNumber });
-    const expected = process.env[key]?.toLowerCase();
+    const expected = feeEnv[key]?.toLowerCase();
     if (!expected || !code || keccak256(code) !== expected)
       throw new Error("CREATOR_BURN_CODE_PIN_MISMATCH");
   }

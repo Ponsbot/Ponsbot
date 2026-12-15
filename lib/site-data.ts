@@ -13,6 +13,7 @@ import { mergeWalletTokenHoldings, parseExplorerHoldings, walletBalanceTokens, t
 export type { PublicHolding } from "./wallet-holdings";
 
 export type PublicLaunch = {
+  protocolVersion?: 2|3; poolId?: string;
   name: string; symbol: string; imageUri: string; description?: string;
   website?: string; twitter?: string; telegram?: string; tokenAddress?: string;
   transactionHash: string; devBuySucceeded?: boolean; creatorAddress?: string; createdAt: number;

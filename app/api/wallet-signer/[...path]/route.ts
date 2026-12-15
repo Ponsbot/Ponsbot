@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { resolveAutomatedFeeStack,ponsV3LaunchPreflight } from "@/lib/wallet-signer/service";
+import { withPonsFeeVersion } from "@/lib/wallet-signer/pons-fee-stack";
 import { ZodError } from "zod";
 import { redactSignerDiagnostic } from "@/lib/signer-diagnostics";
 import { automatedFeeBroadcastRequestSchema, automatedFeeControllerBroadcastRequestSchema, automatedFeeControllerTransactionRequestSchema, automatedFeeDeliveryTransactionRequestSchema, automatedFeeKeeperTransactionRequestSchema, automatedFeePairRouteBroadcastRequestSchema, automatedFeePairRouteRequestSchema, automatedFeeQuoteRequestSchema, automatedFeeSweepTransactionRequestSchema, automatedFeeTransactionStatusRequestSchema, automatedFeeVaultDeploymentStatusRequestSchema, automatedFeeVaultPredictionRequestSchema, balanceRequestSchema, broadcastRequestSchema, executionRequestSchema, feeClaimPlanRequestSchema, freeLaunchDevBuyEligibilityRequestSchema, freeLaunchFundingEstimateRequestSchema, freeLaunchSponsorshipRequestSchema, freeLaunchSponsorshipStatusRequestSchema, holderDistributorRequestSchema, launchPreparationRequestSchema, ponsPairRequestSchema, spendableEthRequestSchema, tokenMetadataRequestSchema, tokenValueAtBlockRequestSchema, transactionStatusRequestSchema, usdTokenAmountRequestSchema, walletRequestSchema } from "@/lib/wallet-signer/policy";
@@ -76,6 +78,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
   try {
     const path = (await context.params).path.join("/");
     const body = await boundedJson(request, path.startsWith("v1/liquidity/") ? 131_072 : 16_384);
+    if(path==="v1/transactions/launch-v3-preflight")return NextResponse.json(await ponsV3LaunchPreflight(body));
     if (path === "v1/agents/markets") return NextResponse.json(await agentMarketSnapshot(body), { headers: { "cache-control": "no-store" } });
     if (path === "v1/agents/live-context") return NextResponse.json(await agentLiveContext(body), { headers: { "cache-control": "no-store" } });
     if (path === "v1/agents/live-balances") return NextResponse.json(await agentLiveBalances(body), { headers: { "cache-control": "no-store" } });
@@ -121,6 +124,10 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
         : "";
       assertAutomatedFeeEnrollmentProof(request.headers, path, proofIdentity, body);
     }
+    const feePath=productionAutomatedFeePaths.has(path)||path.startsWith("v1/creator-burn/");
+    const feeFactory=feePath?await resolveAutomatedFeeStack(body):undefined;
+    return await withPonsFeeVersion(feeFactory,async()=>{
+    if(feePath && body && typeof body==="object" && "protocolVersion" in body)delete body.protocolVersion;
     if (path === "v1/creator-burn/deploy-layer") return NextResponse.json(await deployCreatorLayer(body));
     if (path === "v1/creator-burn/launch-preflight") return NextResponse.json(await creatorLayerLaunchPreflight());
     if (path === "v1/creator-burn/new-launch-preflight") return NextResponse.json(await creatorNewLaunchPreflight());
@@ -348,6 +355,7 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
       return NextResponse.json(await transactionStatus(input));
     }
     return NextResponse.json({ error: "not found" }, { status: 404 });
+    });
   } catch (error) {
     if (error instanceof RequestBodyError) return NextResponse.json({ error: error.message }, { status: error.status });
     return errorResponse(error, (await context.params).path.join("/") === "v1/liquidity/quote");

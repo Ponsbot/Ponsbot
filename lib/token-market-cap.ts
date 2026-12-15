@@ -6,6 +6,7 @@ import type { PublicLaunch } from "@/lib/site-data";
 import { reliableHttp } from "@/lib/rpc-http";
 import { indexedNativeV4Pools } from "@/lib/indexed-v4-routes";
 import { DEFAULT_PONS_V2_FACTORY, DEFAULT_PONS_V4_STATE_VIEW } from "@/lib/pons-runtime-defaults";
+import { PONS_V3_FACTORY, ponsV3FactoryAbi, isPonsV3Factory } from "./pons-v3";
 
 const DEFAULT_FACTORY = DEFAULT_PONS_V2_FACTORY as Address;
 const DEFAULT_STATE_VIEW = DEFAULT_PONS_V4_STATE_VIEW as Address;
@@ -56,7 +57,12 @@ export async function tokenMarketCapUsd(token: Address, blockNumber?: bigint, si
   if (blockNumber === undefined && existing && existing.expiresAt > Date.now()) return existing.value;
   const rpc = rpcClient(signal);
   const infrastructure = marketInfrastructure(configured);
-  const launched = await rpc.readContract({ address: infrastructure.factory, abi: factoryAbi, functionName: "getLaunchedToken", args: [token], blockNumber });
+  let factory=infrastructure.factory;
+  let launched = await rpc.readContract({ address: factory, abi: factoryAbi, functionName: "getLaunchedToken", args: [token], blockNumber });
+  if(!launched.exists && !isPonsV3Factory(factory)) {
+    launched=await rpc.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token],blockNumber});
+    factory=PONS_V3_FACTORY;
+  }
   if (!launched.exists || launched.phase === 1 || launched.phase === 3) return remember(key, undefined);
   const [supplyRaw, tokenDecimals, quote] = await Promise.all([
     rpc.readContract({ address: token, abi: erc20Abi, functionName: "totalSupply", blockNumber }),
@@ -69,7 +75,9 @@ export async function tokenMarketCapUsd(token: Address, blockNumber?: bigint, si
     const [quoteReserve, tokenReserve] = await rpc.readContract({ address: launched.curve, abi: curveAbi, functionName: "getReserves", blockNumber });
     tokenPriceInQuote = Number(formatUnits(quoteReserve, quote.decimals)) / Number(formatUnits(tokenReserve, tokenDecimals));
   } else {
-    const hook = await rpc.readContract({ address: infrastructure.factory, abi: factoryAbi, functionName: "memeHook", blockNumber });
+    const hook = isPonsV3Factory(factory)
+      ? await rpc.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token],blockNumber})
+      : await rpc.readContract({ address: factory, abi: factoryAbi, functionName: "memeHook", blockNumber });
     const [currency0, currency1] = launched.pairToken.toLowerCase() < token.toLowerCase() ? [launched.pairToken, token] : [token, launched.pairToken];
     const poolId = keccak256(encodeAbiParameters(
       [{ type: "address" }, { type: "address" }, { type: "uint24" }, { type: "int24" }, { type: "address" }],

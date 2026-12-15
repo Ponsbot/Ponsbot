@@ -60,6 +60,7 @@ const sweepFeesOperation = z.object({
 }).strict();
 const launchOperation = z.object({
   type: z.enum(["pons_v2_launch", "pons_v2_launch_and_buy"]), launchMode: z.literal("pons"),
+  protocolVersion: z.literal(3).optional(),
   factoryAddress: address, launchAndBuyRouter: address, name: z.string().min(1).refine(value => tokenCharacterCount(value) <= 48 && utf8Bytes(value) <= 64),
   symbol: z.string().regex(tokenPattern(/^[A-Z0-9]{1,16}$/)).refine(value => utf8Bytes(value) <= 16), imageUri: z.string().max(512).refine(value => utf8Bytes(value) <= 512),
   description: z.string().max(280),

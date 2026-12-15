@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { isPonsV3Factory } from "../lib/pons-v3";
 import { redactSignerDiagnostic } from "../lib/signer-diagnostics";
 import { retryFeeInspection } from "../lib/fee-inspection-retry";
 import { internal } from "./_generated/api";
@@ -541,7 +542,8 @@ export const predictNewLaunchVault = internalAction({
       `ponsbot:creator-fee-layer-v2:${args.requestId}`,
     ));
     const creatorLayerSalt = `0x${Array.from(new Uint8Array(layerDigest)).map((value) => value.toString(16).padStart(2, "0")).join("")}`;
-    const vaultFactoryAddress = process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS?.trim();
+    const vaultFactoryAddress = (isPonsV3Factory(args.ponsFactoryAddress)
+      ? process.env.PONS_V3_AUTOMATED_FEE_VAULT_FACTORY_ADDRESS : process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS)?.trim();
     if (!vaultFactoryAddress) throw new Error("automated fee vault factory is not configured");
     const prediction = await signerRequest<{ vaultAddress: string }>("/v1/automated-fees/predict-vault", {
       chainId: ROBINHOOD_CHAIN_ID, tokenAddress: "0x0000000000000000000000000000000000000000", vaultFactoryAddress,
@@ -549,6 +551,7 @@ export const predictNewLaunchVault = internalAction({
     });
     const executionBps = creatorBurnExecutionBps("0x0000000000000000000000000000000000000000", args.selfBurnBps);
     const layerPrediction = await signerRequest<{ layerAddress: string }>("/v1/creator-burn/predict-new-launch-layer", {
+      ...(isPonsV3Factory(args.ponsFactoryAddress)?{protocolVersion:3}:{}),
       vaultAddress: prediction.vaultAddress, owner: args.ownerAddress, selfBurnBps: executionBps, salt: creatorLayerSalt,
     });
     return { vaultAddress: prediction.vaultAddress, deploymentSalt, creatorLayerAddress: layerPrediction.layerAddress,
@@ -1314,8 +1317,9 @@ export const deployPreparedEnrollment = internalAction({
       let transactionHash = program.deploymentTransactionHash;
       let signedTransaction = program.deploymentSignedTransaction;
       let transactionNonce = program.deploymentTransactionNonce;
-      const ponsFactoryAddress = process.env.PONS_V2_FACTORY_ADDRESS?.trim();
-      const vaultFactoryAddress = process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS?.trim();
+      const ponsFactoryAddress = launch.factoryAddress || process.env.PONS_V2_FACTORY_ADDRESS?.trim();
+      const vaultFactoryAddress = (isPonsV3Factory(ponsFactoryAddress)
+        ? process.env.PONS_V3_AUTOMATED_FEE_VAULT_FACTORY_ADDRESS : process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS)?.trim();
       if (!ponsFactoryAddress || !vaultFactoryAddress) throw new Error("automated fee deployment addresses are not configured");
       if (!signedTransaction || !transactionHash || transactionNonce === undefined) {
         const prediction = await signerRequest<{ vaultAddress: string; feeEscrow: string }>("/v1/automated-fees/predict-vault", {

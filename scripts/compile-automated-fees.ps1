@@ -25,6 +25,7 @@ New-Item -ItemType Directory -Force -Path $output | Out-Null
 & $compiler --optimize --optimize-runs 200 --bin --bin-runtime --abi `
   (Join-Path $projectRoot "contracts\src\PonsBotFeeControl.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotFeeVault.sol") `
+  (Join-Path $projectRoot "contracts\src\PonsBotFeeVaultV3.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotFeeVaultFactory.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotBuybackAdapter.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotNativeBuybackExecutor.sol") `
@@ -33,6 +34,7 @@ New-Item -ItemType Directory -Force -Path $output | Out-Null
   (Join-Path $projectRoot "contracts\src\PonsBotCreatorBurnVaultV2.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotCreatorBurnVaultFactoryV2.sol") `
   (Join-Path $projectRoot "contracts\src\PonsBotCreatorBurnExecutor.sol") `
+  (Join-Path $projectRoot "contracts\src\PonsBotCreatorBurnExecutorV3.sol") `
   -o $output --overwrite
 if ($LASTEXITCODE -ne 0) { throw "Solidity compilation failed." }
 

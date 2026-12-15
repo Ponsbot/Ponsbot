@@ -1,5 +1,6 @@
 import { tokenPattern } from "../lib/token-pattern";
 import { signerRequest as automatedFeeSignerRequest } from "./automatedFeeEngine";
+import { PONS_V3_FACTORY, PONS_V3_DISTRIBUTOR_FACTORY,selectPonsLaunchVersion } from "../lib/pons-v3";
 import { v } from "convex/values";
 import { walletAmountUnitsMatchText, EXPLICIT_USD_MESSAGE } from "../lib/explicit-usd-amount";
 import { grokLaunchFeeRejection } from "../lib/launch-recipient-policy";
@@ -106,6 +107,7 @@ type SubmittedTransaction = {
   tokenAddress?: string;
   poolAddress?: string;
   positionId?: string;
+  poolId?: string;
   devBuyWei?: string;
   devBuySucceeded?: boolean;
   toAddress?: string;
@@ -1124,6 +1126,9 @@ export const advanceClaimWorkflow = internalMutation({
 });
 
 const launchRecordValidator = v.object({
+  protocolVersion: v.optional(v.union(v.literal(2), v.literal(3))),
+  factoryAddress: v.optional(v.string()),
+  poolId: v.optional(v.string()),
   sourcePostId: v.optional(v.string()),
   ownerXUserId: v.string(),
   launcherUsername: v.optional(v.string()),
@@ -2078,6 +2083,7 @@ export const recordConfirmedExecution = internalMutation({
             .unique()
         : null;
       const publicFields = {
+        ...(args.launch.protocolVersion===3?{publicGraduated:true,publicGraduationUpdatedAt:now}:{}),
         creatorAddress: launchWallet?.address,
         pairSymbol:
           args.launch.pairToken === "0x0000000000000000000000000000000000000000"
@@ -2100,8 +2106,8 @@ export const recordConfirmedExecution = internalMutation({
             ? {
                 normalizedTokenAddress: args.launch.tokenAddress.toLowerCase(),
                 publicPublished: true,
-                graduationAnnouncementStatus: "monitoring" as const,
-                graduationMonitorNextCheckAt: now,
+                graduationAnnouncementStatus: args.launch.protocolVersion===3 ? "ignored" as const : "monitoring" as const,
+                graduationMonitorNextCheckAt: args.launch.protocolVersion===3 ? undefined : now,
               }
             : {}),
           createdAt: now,
@@ -2115,10 +2121,10 @@ export const recordConfirmedExecution = internalMutation({
             ? {
                 normalizedTokenAddress: args.launch.tokenAddress.toLowerCase(),
                 publicPublished: true,
-                ...(launch.graduationAnnouncementStatus
+                ...(args.launch.protocolVersion===3?{graduationAnnouncementStatus:"ignored" as const,graduationMonitorNextCheckAt:undefined}:launch.graduationAnnouncementStatus
                   ? {}
                   : { graduationAnnouncementStatus: "monitoring" as const }),
-                ...(launch.graduationMonitorNextCheckAt === undefined
+                ...(args.launch.protocolVersion!==3 && launch.graduationMonitorNextCheckAt === undefined
                   ? { graduationMonitorNextCheckAt: now }
                   : {}),
               }
@@ -2913,7 +2919,7 @@ export const reconcileTransaction = internalAction({
       const expectedFactory = current.transaction.callKind.startsWith(
         "pons_v2_launch",
       )
-        ? (await ctx.runQuery(internal.registry.runtimeConfig, {})).contracts
+        ? current.launch?.factoryAddress || (await ctx.runQuery(internal.registry.runtimeConfig, {})).contracts
             .pons_v2_factory
         : undefined;
       const expectedCreatorFeeRecipient =
@@ -2969,6 +2975,8 @@ export const reconcileTransaction = internalAction({
             ownerXUserId: current.launch.ownerXUserId,
             launcherUsername: current.launch.launcherUsername,
             launchMode: current.launch.launchMode,
+            protocolVersion: current.launch.protocolVersion,
+            factoryAddress: current.launch.factoryAddress,
             name: current.launch.name,
             symbol: current.launch.symbol,
             imageUri: current.launch.imageUri,
@@ -2982,6 +2990,7 @@ export const reconcileTransaction = internalAction({
             tokenAddress: result.tokenAddress || current.launch.tokenAddress,
             poolAddress: result.poolAddress || current.launch.poolAddress,
             positionId: result.positionId || current.launch.positionId,
+            poolId: result.poolId || current.launch.poolId,
             devBuySucceeded: result.devBuySucceeded,
           }
         : undefined;
@@ -3188,6 +3197,28 @@ export const persistLaunchPrediction = internalMutation({
   },
 });
 
+export const pinLaunchProtocol = internalMutation({
+  args: {requestId:v.string()},
+  handler: async(ctx,{requestId})=>{
+    const request=await ctx.db.query("walletRequests").withIndex("by_request_id",q=>q.eq("requestId",requestId)).unique();
+    if(!request)throw new Error("Wallet request not found");
+    if(request.launchProtocolVersion)return request.launchProtocolVersion;
+    const cutoff=Number(process.env.PONS_V3_X_LAUNCH_CUTOVER_MS || "Infinity");
+    const version=selectPonsLaunchVersion({source:request.source,enabled:process.env.PONS_V3_X_LAUNCHES_ENABLED==="true",
+      createdAt:request.createdAt,cutover:cutoff,hasPrediction:!!request.preparedLaunchSalt});
+    await ctx.db.patch(request._id,{launchProtocolVersion:version});
+    return version;
+  },
+});
+
+export const tokenLaunchStack = internalQuery({
+  args:{tokenAddress:v.string()},
+  handler:async(ctx,{tokenAddress})=>{
+    const launch=await ctx.db.query("tokenLaunches").withIndex("by_normalized_token_address",q=>q.eq("normalizedTokenAddress",tokenAddress.toLowerCase())).unique();
+    return launch?.protocolVersion===3?{factory:PONS_V3_FACTORY,distributor:PONS_V3_DISTRIBUTOR_FACTORY}:null;
+  },
+});
+
 async function prepareAndPersistLaunch(
   ctx: ActionCtx,
   wallet: Doc<"cryptoWallets">,
@@ -3230,7 +3261,7 @@ async function prepareAndPersistLaunch(
     !/^0x[a-fA-F0-9]{64}$/.test(prediction.preparedSalt) ||
     !safeAddress(prediction.predictedTokenAddress) ||
     !safeAddress(prediction.predictedCurveAddress) ||
-    !prediction.predictedTokenAddress.toLowerCase().endsWith("b07")
+    (operation.protocolVersion !== 3 && !prediction.predictedTokenAddress.toLowerCase().endsWith("b07"))
   )
     throw new Error("signer returned an invalid b07 launch prediction");
   await ctx.runMutation(internal.wallets.persistLaunchPrediction, {
@@ -3259,12 +3290,12 @@ function formatBufferedGasEstimate(valueWei: string) {
   return display.replace(/\.?0+$/, "");
 }
 
-export async function verifyCreatorFeeLaunchSetup() {
+export async function verifyCreatorFeeLaunchSetup(protocolVersion?: number) {
   try {
     // Creator-fee endpoints require the enrollment HMAC as well as the bearer
     // token. The ordinary wallet signer client does not attach that proof.
     const readiness = await automatedFeeSignerRequest<{ ready: boolean }>(
-      "/v1/creator-burn/new-launch-preflight", {}, 30_000,
+      "/v1/creator-burn/new-launch-preflight", protocolVersion===3?{protocolVersion:3}:{}, 30_000,
     );
     if (readiness.ready !== true) throw new Error("Creator fee preflight incomplete");
   } catch (error) {
@@ -3279,6 +3310,7 @@ export function safeFailure(
 ) {
   const message =
     error instanceof Error ? error.message : "wallet request failed";
+  if(message.includes("PONS_PAIR_NOT_APPROVED"))return "⚠️ Pons doesn’t currently support that pairing asset. Reply with a different pairing asset to continue your launch.";
   if (message.startsWith("CREATOR_FEE_LAUNCH_PREFLIGHT_FAILED"))
     return "⚠️ I couldn't verify the requested creator-fee setup. No token was launched.";
   if (/Creator-fee configuration did not finish/i.test(message))
@@ -4664,9 +4696,10 @@ export const executeCommand = internalAction({
         ) {
           if (!commandToken || !safeAddress(commandToken))
             throw new Error("token lookup was not resolved by the registry");
+          const launchStack=await ctx.runQuery(internal.wallets.tokenLaunchStack,{tokenAddress:commandToken});
           const distributorFactoryAddress =
-            registry.contracts.pons_holder_distributor_factory;
-          const factoryAddress = registry.contracts.pons_v2_factory;
+            launchStack?.distributor || registry.contracts.pons_holder_distributor_factory;
+          const factoryAddress = launchStack?.factory || registry.contracts.pons_v2_factory;
           if (
             !safeAddress(distributorFactoryAddress || "") ||
             !safeAddress(factoryAddress || "")
@@ -5517,6 +5550,15 @@ export const executeCommand = internalAction({
         }
         let executionCommand: Exclude<WalletCommand, { kind: "unknown" }> =
           command;
+        if(command.kind==="launch"){
+          const version=await ctx.runMutation(internal.wallets.pinLaunchProtocol,{requestId});
+          if(version===3){
+            await signerRequest("/v1/transactions/launch-v3-preflight",{ownerAddress:wallet.address,
+              pairToken:resolveLaunchPair(command.pairToken,registry.pairs),launchConfigId:process.env.PONS_LAUNCH_CONFIG_ID||"0"});
+            if(!command.holderFeeSharing && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase()==="true"
+              && process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase()==="true")await verifyCreatorFeeLaunchSetup(3);
+          }
+        }
         if (command.kind === "buy" && commandToken) {
           const funded = await fundedBuyCommand(
             ctx,
@@ -5625,6 +5667,10 @@ export const executeCommand = internalAction({
           wallet.address,
         );
         if (command.kind === "launch") {
+          const version=await ctx.runMutation(internal.wallets.pinLaunchProtocol,{requestId});
+          if(version===3)operation={...operation,protocolVersion:3,
+            factoryAddress:"0x134216dE473810945cD63d6c874e7a5c42E64ced",
+            launchAndBuyRouter:"0x134216dE473810945cD63d6c874e7a5c42E64ced"};
           let automatedVault: { vaultAddress: string; deploymentSalt: string; controllerAddress: string;
             creatorLayerAddress: string; creatorLayerSalt: string; executionBps: number } | undefined;
           workflowStage = "launch_address_preparation";
@@ -5646,11 +5692,11 @@ export const executeCommand = internalAction({
           if (automatedLaunchRequired && !automatedPairSupported)
             throw new Error("CREATOR_FEE_LAUNCH_PREFLIGHT_FAILED: paired route is not configured");
           if (automatedLaunchRequired) {
-            await verifyCreatorFeeLaunchSetup();
+            if(version!==3)await verifyCreatorFeeLaunchSetup(version);
           }
           if (automatedLaunchRequired) {
             const controllerAddress = String(operation.creatorFeeRecipient || wallet.address);
-            const ponsFactoryAddress = registry.contracts.pons_v2_factory;
+            const ponsFactoryAddress = String(operation.factoryAddress);
             if (!safeAddress(controllerAddress) || !safeAddress(ponsFactoryAddress)) {
               throw new Error("automated fee launch enrollment inputs are invalid");
             }
@@ -5748,6 +5794,8 @@ export const executeCommand = internalAction({
                 ownerXUserId: args.xUserId,
                 launcherUsername: userContext.user.username,
                 launchMode: command.launchMode,
+                protocolVersion: operation.protocolVersion===3 ? 3 as const : 2 as const,
+                factoryAddress: String(operation.factoryAddress),
                 name: command.name,
                 symbol: command.symbol,
                 imageUri: String(operation.imageUri || ""),
@@ -7743,9 +7791,10 @@ async function enableHolderFeeSharing(
   registry: RuntimeRegistry,
 ) {
   if (!command.holderFeeSharing) return undefined;
+  const parentRequest=await ctx.runQuery(internal.wallets.getWalletRequest,{requestId:parentRequestId});
   const distributorFactoryAddress =
-    registry.contracts.pons_holder_distributor_factory;
-  const factoryAddress = registry.contracts.pons_v2_factory;
+    parentRequest?.launchProtocolVersion===3?PONS_V3_DISTRIBUTOR_FACTORY:registry.contracts.pons_holder_distributor_factory;
+  const factoryAddress = parentRequest?.launchProtocolVersion===3?PONS_V3_FACTORY:registry.contracts.pons_v2_factory;
   if (
     !safeAddress(distributorFactoryAddress || "") ||
     !safeAddress(factoryAddress || "")

@@ -177,6 +177,18 @@ export const discoverSources = internalMutation({
     for (const launch of launches) {
       if (!launch.tokenAddress || isTokenIndexExcluded(launch.tokenAddress) || !launch.poolAddress || !/^0x(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})$/.test(launch.poolAddress)) continue;
       const normalizedToken = launch.tokenAddress.toLowerCase();
+      if(launch.protocolVersion===3) {
+        // Instant pools never had a bonding curve. In particular, do not seed
+        // a shared zero-address curve checkpoint for every V3 token.
+        if(launch.poolId && /^0x[\da-fA-F]{64}$/.test(launch.poolId)) {
+          publicSources.add(`${normalizedToken}:v4_pool`);
+          await seedCheckpoint(ctx,{tokenAddress:launch.tokenAddress,poolAddress:launch.poolId,
+            pairToken:launch.pairToken||ZERO_ADDRESS,source:"v4_pool",launchCreatedAt:launch.createdAt,
+            backfillComplete:byTokenSource.get(`${normalizedToken}:v4_pool`)?.backfillComplete??false,
+            freezeWhenComplete:false},byTokenSource.get(`${normalizedToken}:v4_pool`));
+        }
+        continue;
+      }
       publicSources.add(`${normalizedToken}:bonding_curve`);
       const market = marketsByToken.get(normalizedToken);
       const graduated = launch.publicGraduated === true || market?.graduated === true;

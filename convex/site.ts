@@ -30,6 +30,8 @@ function publicLaunch(
     createdAt: number;
     pairToken?: string;
     poolAddress?: string;
+    protocolVersion?: 2|3;
+    poolId?: string;
     launcherUsername?: string;
     creatorAddress?: string;
     pairSymbol?: string;
@@ -76,6 +78,8 @@ function publicLaunch(
     pairToken: launch.pairToken,
     pairSymbol: launch.pairSymbol || pairSymbol,
     poolAddress: launch.poolAddress,
+    protocolVersion: launch.protocolVersion,
+    poolId: launch.poolId,
     creatorAddress: launch.creatorAddress || creatorAddress,
     launcherUsername: effectiveLauncher,
     launchPostUrl:

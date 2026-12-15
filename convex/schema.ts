@@ -588,6 +588,7 @@ export default defineSchema({
     .index("by_token_address", ["tokenAddress"]),
 
   walletRequests: defineTable({
+    launchProtocolVersion: v.optional(v.union(v.literal(2), v.literal(3))),
     telegramUpdateId: v.optional(v.string()),
     requestId: v.string(),
     sourcePostId: v.string(),
@@ -802,6 +803,9 @@ export default defineSchema({
     .index("by_status_created_at", ["status", "createdAt"]),
 
   tokenLaunches: defineTable({
+    protocolVersion: v.optional(v.union(v.literal(2), v.literal(3))),
+    factoryAddress: v.optional(v.string()),
+    poolId: v.optional(v.string()),
     requestId: v.string(),
     sourcePostId: v.optional(v.string()),
     ownerXUserId: v.string(),

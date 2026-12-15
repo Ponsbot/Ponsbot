@@ -1,3 +1,5 @@
+import { feeEnv,currentFeeVersion } from "./pons-fee-stack";
+import { PONS_V3_FACTORY,ponsV3FactoryAbi } from "../pons-v3";
 import { z } from "zod";
 import {
   encodeFunctionData,
@@ -57,18 +59,18 @@ const eq = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 /** Read-only preflight before creating a token. This cannot make separate
  * deployment/configuration transactions atomic with the Pons launch. */
 export async function creatorLayerLaunchPreflight() {
-  if (process.env.CREATOR_SELF_BUYBACK_ENABLED !== "true") throw new Error("CREATOR_BURN_DISABLED");
+  if (feeEnv.CREATOR_SELF_BUYBACK_ENABLED !== "true") throw new Error("CREATOR_BURN_DISABLED");
   const { client, role } = creatorBurnSignerContext();
   if (await client.getChainId() !== 4663) throw new Error("Wrong chain");
-  const factory = address.parse(process.env.CREATOR_SELF_BUYBACK_FACTORY_ADDRESS) as Address;
-  const executor = address.parse(process.env.CREATOR_SELF_BUYBACK_EXECUTOR_ADDRESS) as Address;
-  for (const [target, hash] of [[factory, process.env.CREATOR_SELF_BUYBACK_FACTORY_CODE_HASH], [executor, process.env.CREATOR_SELF_BUYBACK_EXECUTOR_CODE_HASH]] as const) {
+  const factory = address.parse(feeEnv.CREATOR_SELF_BUYBACK_FACTORY_ADDRESS) as Address;
+  const executor = address.parse(feeEnv.CREATOR_SELF_BUYBACK_EXECUTOR_ADDRESS) as Address;
+  for (const [target, hash] of [[factory, feeEnv.CREATOR_SELF_BUYBACK_FACTORY_CODE_HASH], [executor, feeEnv.CREATOR_SELF_BUYBACK_EXECUTOR_CODE_HASH]] as const) {
     const code = await client.getCode({ address: target });
     if (!code || keccak256(code) !== hash) throw new Error("CREATOR_BURN_CODE_PIN_MISMATCH");
   }
   for (const [target, functionName, expected] of [
-    [factory, "primaryFactory", process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS],
-    [factory, "feeControl", process.env.AUTOMATED_FEE_CONTROL_ADDRESS],
+    [factory, "primaryFactory", feeEnv.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS],
+    [factory, "feeControl", feeEnv.AUTOMATED_FEE_CONTROL_ADDRESS],
     [factory, "executor", executor], [executor, "registry", factory],
   ] as const) {
     if (!expected || !eq(await client.readContract({ address: target, abi, functionName }), expected)) throw new Error("CREATOR_BURN_REGISTRY_MISMATCH");
@@ -82,19 +84,28 @@ export async function creatorLayerLaunchPreflight() {
 
 /** The deterministic stack used by every new wallet-distribution launch. */
 export async function creatorNewLaunchPreflight() {
-  if (process.env.CREATOR_SELF_BUYBACK_ENABLED !== "true") throw new Error("CREATOR_BURN_DISABLED");
+  if (feeEnv.CREATOR_SELF_BUYBACK_ENABLED !== "true") throw new Error("CREATOR_BURN_DISABLED");
   const { client, role } = creatorBurnSignerContext();
   if (await client.getChainId() !== 4663) throw new Error("Wrong chain");
-  const factory = address.parse(process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
-  const executor = address.parse(process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_ADDRESS) as Address;
-  for (const [target, hash] of [[factory, process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_CODE_HASH],
-    [executor, process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_CODE_HASH]] as const) {
+  const factory = address.parse(feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
+  const executor = address.parse(feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_ADDRESS) as Address;
+  if(currentFeeVersion()===3) {
+    const checkAbi=parseAbi(["function ponsFactory() view returns(address)","function hook() view returns(address)"]);
+    const [factory,h,defaultHook]=await Promise.all([
+      client.readContract({address:executor,abi:checkAbi,functionName:"ponsFactory"}),
+      client.readContract({address:executor,abi:checkAbi,functionName:"hook"}),
+      client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"defaultHook"}),
+    ]);
+    if(!eq(factory,PONS_V3_FACTORY)||!eq(h,defaultHook))throw new Error("CREATOR_BURN_V3_HOOK_MISMATCH");
+  }
+  for (const [target, hash] of [[factory, feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_CODE_HASH],
+    [executor, feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_EXECUTOR_CODE_HASH]] as const) {
     const code = await client.getCode({ address: target });
     if (!hash || !code || keccak256(code) !== hash) throw new Error("CREATOR_BURN_CODE_PIN_MISMATCH");
   }
   for (const [target, functionName, expected] of [
-    [factory, "primaryFactory", process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS],
-    [factory, "feeControl", process.env.AUTOMATED_FEE_CONTROL_ADDRESS],
+    [factory, "primaryFactory", feeEnv.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS],
+    [factory, "feeControl", feeEnv.AUTOMATED_FEE_CONTROL_ADDRESS],
     [factory, "executor", executor], [executor, "registry", factory],
   ] as const) {
     if (!expected || !eq(await client.readContract({ address: target, abi, functionName }), expected))
@@ -102,7 +113,7 @@ export async function creatorNewLaunchPreflight() {
   }
   const admin = await role("AUTOMATED_FEE_ADMIN_CDP_ACCOUNT_NAME", "AUTOMATED_FEE_ADMIN_ADDRESS");
   const keeper = await role("AUTOMATED_FEE_KEEPER_CDP_ACCOUNT_NAME", "AUTOMATED_FEE_KEEPER_ADDRESS");
-  if (!eq(await client.readContract({ address: address.parse(process.env.AUTOMATED_FEE_CONTROL_ADDRESS) as Address,
+  if (!eq(await client.readContract({ address: address.parse(feeEnv.AUTOMATED_FEE_CONTROL_ADDRESS) as Address,
     abi, functionName: "admin" }), admin.address)) throw new Error("CREATOR_BURN_ADMIN_MISMATCH");
   const [adminBalance, keeperBalance] = await Promise.all([
     client.getBalance({ address: admin.address }), client.getBalance({ address: keeper.address }),
@@ -118,7 +129,7 @@ export async function creatorNewLaunchPreflight() {
 export async function predictCreatorNewLaunchLayer(input: unknown) {
   const r = newLaunchLayerRequest.omit({ idempotencyKey: true, signedTransaction: true, expectedLayer: true }).parse(input);
   const { client } = creatorBurnSignerContext();
-  const factory = address.parse(process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
+  const factory = address.parse(feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
   const layer = await client.readContract({ address: factory, abi, functionName: "predictLayerAddress",
     args: [r.vaultAddress as Address, r.owner as Address, r.selfBurnBps, r.salt as Hex] });
   return { layerAddress: layer };
@@ -132,7 +143,7 @@ export async function deployCreatorNewLaunchLayer(input: unknown) {
   // operator disables initiation before this transaction is prepared.
   await executionAccess({ vaultAddress: r.vaultAddress });
   if (await client.getChainId() !== 4663) throw new Error("Wrong chain");
-  const factory = address.parse(process.env.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
+  const factory = address.parse(feeEnv.CREATOR_SELF_BUYBACK_NEW_LAUNCH_FACTORY_ADDRESS) as Address;
   const account = await role("AUTOMATED_FEE_ADMIN_CDP_ACCOUNT_NAME", "AUTOMATED_FEE_ADMIN_ADDRESS");
   const predicted = await client.readContract({ address: factory, abi, functionName: "predictLayerAddress",
     args: [r.vaultAddress as Address, r.owner as Address, r.selfBurnBps, r.salt as Hex] });
@@ -179,20 +190,20 @@ export async function deployCreatorNewLaunchLayer(input: unknown) {
 }
 export async function deployCreatorLayer(input: unknown) {
   const r = layerDeploymentRequest.parse(input);
-  const enabled = process.env.CREATOR_SELF_BUYBACK_ENABLED === "true";
+  const enabled = feeEnv.CREATOR_SELF_BUYBACK_ENABLED === "true";
   if (!enabled && !r.signedTransaction)
     throw new Error("CREATOR_BURN_DISABLED");
   const { client, role, cdp, executionAccess } = creatorBurnSignerContext();
   await executionAccess({ vaultAddress: r.vaultAddress });
   if ((await client.getChainId()) !== 4663) throw new Error("Wrong chain");
-  const factory = process.env.CREATOR_SELF_BUYBACK_FACTORY_ADDRESS as Address;
-  const executor = process.env.CREATOR_SELF_BUYBACK_EXECUTOR_ADDRESS as Address;
+  const factory = feeEnv.CREATOR_SELF_BUYBACK_FACTORY_ADDRESS as Address;
+  const executor = feeEnv.CREATOR_SELF_BUYBACK_EXECUTOR_ADDRESS as Address;
   for (const [a, k] of [
     [factory, "CREATOR_SELF_BUYBACK_FACTORY_CODE_HASH"],
     [executor, "CREATOR_SELF_BUYBACK_EXECUTOR_CODE_HASH"],
   ] as const) {
     const code = await client.getCode({ address: a });
-    if (!code || keccak256(code) !== process.env[k])
+    if (!code || keccak256(code) !== feeEnv[k])
       throw new Error("CREATOR_BURN_CODE_PIN_MISMATCH");
   }
   const read = (
@@ -209,16 +220,16 @@ export async function deployCreatorLayer(input: unknown) {
   if (
     !eq(
       await read(factory, "primaryFactory"),
-      process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS!,
+      feeEnv.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS!,
     ) ||
     !eq(
       await read(factory, "feeControl"),
-      process.env.AUTOMATED_FEE_CONTROL_ADDRESS!,
+      feeEnv.AUTOMATED_FEE_CONTROL_ADDRESS!,
     ) ||
     !eq(await read(factory, "executor"), executor) ||
     !eq(await read(executor, "registry"), factory) ||
     !(await client.readContract({
-      address: process.env.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS as Address,
+      address: feeEnv.AUTOMATED_FEE_VAULT_FACTORY_ADDRESS as Address,
       abi,
       functionName: "isVault",
       args: [primary],

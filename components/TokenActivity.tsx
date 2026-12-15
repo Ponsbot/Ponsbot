@@ -11,10 +11,11 @@ import { activityCacheOnly, activityNextRefreshDelay, type PageTrade, type PageH
 type Trade = PageTrade;
 type Holder = PageHolder;
 
-export function TokenActivity({ tokenAddress, poolAddress, symbol, currentMarketCapUsd, currentMarketCapUpdatedAt, volume24hUsd, volume24hUpdatedAt, graduated, artwork, summary, details }: {
+export function TokenActivity({ tokenAddress, poolAddress, symbol, currentMarketCapUsd, currentMarketCapUpdatedAt, volume24hUsd, volume24hUpdatedAt, graduated, protocolVersion, artwork, summary, details }: {
   tokenAddress: string; poolAddress?: string; symbol: string; currentMarketCapUsd?: number; currentMarketCapUpdatedAt?: number; volume24hUsd?: number; volume24hUpdatedAt?: number;
   artwork: ReactNode; summary: ReactNode; details: ReactNode;
   graduated?: boolean;
+  protocolVersion?:2|3;
 }) {
   const refreshSession = usePageRefreshSession();
   const { active, canRefresh } = refreshSession;
@@ -127,7 +128,7 @@ export function TokenActivity({ tokenAddress, poolAddress, symbol, currentMarket
   // keeps the chart following the active venue after a Pons graduation. Leave
   // the embed mounted independently of our five-minute data polling session.
   const geckoUrl = poolAddress ? `https://www.geckoterminal.com/robinhood/tokens/${encodeURIComponent(tokenAddress)}?embed=1&info=0&swaps=0` : undefined;
-  return <TokenMarketSnapshotContext.Provider value={{ marketCapUsd: liveMarketCapUsd, graduated: liveGraduated }}><section className="token-market-panel">
+  return <TokenMarketSnapshotContext.Provider value={{ marketCapUsd: liveMarketCapUsd, graduated: liveGraduated, protocolVersion }}><section className="token-market-panel">
     <div className="token-page-columns"><div className="token-left-column">
     <div className="token-market-overview"><div className="token-market-artwork">{artwork}</div><div className="token-market-summary">{summary}</div></div>
     <div className="token-chart-column"><div className="market-chart-head"><div><small>Market Cap</small><strong>{liveMarketCapUsd === undefined ? "—" : formatMoney(liveMarketCapUsd)}</strong></div><div className="market-volume"><small>24h Volume</small><strong>{liveVolume24hUsd === undefined ? "—" : formatMoney(liveVolume24hUsd)}</strong></div></div>{geckoUrl ? <div className="gecko-chart-shell"><iframe src={geckoUrl} title={`${symbol} live chart on GeckoTerminal`} loading="lazy" referrerPolicy="strict-origin-when-cross-origin" allow="clipboard-write" /></div> : <div className="market-chart empty">Chart data is not available for this launch yet.</div>}</div>

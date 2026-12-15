@@ -1,5 +1,6 @@
 import { encodeAbiParameters, keccak256, parseAbi, parseAbiParameters, zeroAddress, type Address, type PublicClient } from "viem";
 import { netCreatorFees, FEE_ACCUMULATION_THRESHOLD_WEI } from "../automated-fee-scheduling";
+import { isPonsV3Factory } from "../pons-v3";
 
 const curveAbi = parseAbi([
   "function quoteFeeBalance() view returns (uint256)",
@@ -36,7 +37,7 @@ export async function inspectFeeAccumulation(input: {
     ]);
     operatorRequired = BigInt(buyback) > 0n;
     if (!operatorRequired) unswept = netCreatorFees(BigInt(fees), BigInt(tax), BigInt(buyback), BigInt(protocol));
-  } else if (launch.phase === 2) {
+  } else if (launch.phase === 2 && !isPonsV3Factory(factory)) {
     const hook = await client.readContract({ address: factory, abi: factoryAbi, functionName: "memeHook", blockNumber });
     const [currency0, currency1] = BigInt(launch.token) < BigInt(launch.pairToken)
       ? [launch.token, launch.pairToken] : [launch.pairToken, launch.token];
@@ -52,6 +53,7 @@ export async function inspectFeeAccumulation(input: {
     operatorRequired = buyback > 0n || tokenFees > 0n || tokenTax > 0n;
     if (!operatorRequired) unswept = netCreatorFees(fees, tax, buyback, BigInt(policy.protocolFeeShareBps));
   }
+  if(isPonsV3Factory(factory))operatorRequired=true;
   const available = input.escrow + unswept;
   const value = available === 0n ? 0n : launch.pairToken === zeroAddress ? available : await input.quoteNative(available);
   if (available > 0n && value <= 0n) throw new Error("AUTOMATED_FEE_ACCUMULATION_QUOTE_UNAVAILABLE");
