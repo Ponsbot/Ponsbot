@@ -17,7 +17,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 const tokenProps = {
   tokenAddress: `0x${"1".repeat(40)}`, poolAddress: `0x${"2".repeat(40)}`, symbol: "PONSBOT",
-  currentMarketCapUsd: 1234, volume24hUsd: 567, artwork: null, summary: null, details: null,
+  currentMarketCapUsd: 1234, volume24hUsd: 567, volume24hUpdatedAt: Date.now(), artwork: null, summary: null, details: null,
 };
 
 function expectSilentPause(html: string) {

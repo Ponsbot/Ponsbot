@@ -1,6 +1,6 @@
 # Pons Bot
 
-Pons Bot brings Robinhood Chain wallets and Pons V2 launches directly to X. Mention [@Ponsbotfamily](https://x.com/Ponsbotfamily) in a post, describe what you want in ordinary language, and receive one clear confirmation when it is complete.
+Pons Bot brings Robinhood Chain wallets and Pons launches directly to X. Mention [@Ponsbotfamily](https://x.com/Ponsbotfamily) in a post, describe what you want in ordinary language, and receive a confirmation when it is complete. New X launches use Pons V3 instant pools; existing tokens and previously prepared requests retain their original protocol and fee infrastructure.
 
 ## What you can do
 
@@ -10,8 +10,8 @@ Pons Bot brings Robinhood Chain wallets and Pons V2 launches directly to X. Ment
 - Send ETH or tokens to a wallet address or another X user.
 - Buy a token and send the purchased amount to someone in one request.
 - Burn tokens by amount or percentage.
-- Launch tokens on Pons V2, with optional artwork, description, website, X account, Telegram link, pairing asset, and developer buy.
-- Claim creator fees after launch. ETH-pair fees can be claimed together; fees in other paired assets are claimed for each launch individually.
+- Launch tokens on Pons with optional artwork, description, website, X account, Telegram link, pairing asset, developer buy, holder fee sharing, or a creator-share buyback-and-burn percentage.
+- Collect creator fees through the automated fee infrastructure and manage Delta Liquidity positions and LP fees.
 
 ## Example posts
 
@@ -25,9 +25,11 @@ Pons Bot brings Robinhood Chain wallets and Pons V2 launches directly to X. Ment
 @Ponsbotfamily claim my fees for $PONSBOT
 ```
 
-## Launching on Pons V2
+## Launching on Pons
 
-Token launches are available through X. A name and ticker are required; all other launch details are optional. Supported pairing assets currently include NVDA, SPCX, GOOGL, TSLA, GME, AAPL, SPY, SNDK, AMD, AMZN, MSFT, META, CRCL, COIN, MU, PLTR, TTWO, COST, DJT, MSTR, QQQ, RDDT, USDG, cbBTC, HIMS, BB, GLD, and ETH. Pons Bot recognizes Hims or Hims & Hers as HIMS, BlackBerry as BB, and Gold or SPDR Gold Trust as GLD. For cbBTC launch pairs, it also recognizes BTC, Bitcoin, Coinbase Bitcoin, Coinbase Wrapped Bitcoin, and Wrapped Bitcoin.
+Token launches are available through X. Include a name and ticker, or give a ticker alone to use it as the name too. Other launch details are optional. New V3 launches create a locked Uniswap V4 position immediately, without a bonding-curve graduation step. Their contract addresses need not have the older `b07` suffix. The Pons fee is checked live, with gas simulated separately.
+
+Supported pairing assets are maintained in `lib/pons-pair-catalog.json` and published in the website guide and help replies. Approval is checked against the selected factory before launching; catalog membership alone is not proof of live approval. ETH is the default. Existing V1/V2 tokens continue using their own contracts and routes.
 
 When a non-ETH pairing asset is selected, the developer buy is made in that paired asset. You can provide an exact asset amount, such as `dev buy 2 MSFT`, or a dollar or ETH amount that Pons Bot converts into the paired asset before launching.
 

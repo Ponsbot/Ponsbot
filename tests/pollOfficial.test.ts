@@ -13,19 +13,19 @@ it('verifies Pons launches without any Pons Bot indexing hint', async () => {
   expect(read.mock.calls[0][0].blockNumber).toBe(100n);
 });
 it('verifies a non-Pons token contract owner', async () => {
-  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce(wallet);
+  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce(wallet);
   expect(await pollOfficial(token, wallet, {}, anchor)).toBe(true);
-  expect(read.mock.calls[1][0]).toMatchObject({ address: token, functionName: 'owner', blockNumber: 100n });
+  expect(read.mock.calls[2][0]).toMatchObject({ address: token, functionName: 'owner', blockNumber: 100n });
 });
 it('does not grant official status to an unrelated external wallet', async () => {
-  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce(token);
+  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce(token);
   expect(await pollOfficial(token, wallet, {}, anchor)).toBe(false);
 });
 it('keeps a token without owner() community', async () => {
-  read.mockResolvedValueOnce({ exists: false }).mockRejectedValueOnce(new ContractFunctionZeroDataError({ functionName: 'owner' }));
+  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce({ exists: false }).mockRejectedValueOnce(new ContractFunctionZeroDataError({ functionName: 'owner' }));
   expect(await pollOfficial(token, wallet, {}, anchor)).toBe(false);
 });
 it('does not treat an RPC failure as a definitive absence of rights', async () => {
-  read.mockResolvedValueOnce({ exists: false }).mockRejectedValueOnce(new BaseError('RPC unavailable'));
+  read.mockResolvedValueOnce({ exists: false }).mockResolvedValueOnce({ exists: false }).mockRejectedValueOnce(new BaseError('RPC unavailable'));
   await expect(pollOfficial(token, wallet, {}, anchor)).rejects.toThrow('RPC unavailable');
 });

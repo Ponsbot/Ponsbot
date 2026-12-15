@@ -1545,7 +1545,9 @@ export const operationalStatus = internalQuery({
     const controllerStatuses = ["reserved", "prepared", "broadcast", "failed", "manual_review"] as const;
     const [programs, runs, controllerChanges, incompleteConfirmedControllers, engine] = await Promise.all([
       Promise.all(programStatuses.map(async (status) => ({
-        status, count: (await ctx.db.query("automatedFeePrograms").filter((q) => q.eq(q.field("status"), status)).take(101)).length,
+        status, count: (await ctx.db.query("automatedFeePrograms").filter((q) => status === "manual_review"
+          ? q.and(q.eq(q.field("status"), status), q.eq(q.field("operatorDisabledAt"), undefined))
+          : q.eq(q.field("status"), status)).take(101)).length,
       }))),
       Promise.all(runStatuses.map(async (status) => ({
         status, count: (await ctx.db.query("automatedFeeRuns").filter((q) => q.eq(q.field("status"), status)).take(101)).length,
@@ -1573,6 +1575,7 @@ export const operationalStatus = internalQuery({
         infrastructureReady: configuration().infrastructureReady,
       },
       programs, runs,
+      operatorHeldPrograms: (await ctx.db.query("automatedFeePrograms").filter(q => q.neq(q.field("operatorDisabledAt"), undefined)).take(101)).length,
       controllerChanges: [...controllerChanges, { status: "confirmed_incomplete", count: incompleteConfirmedControllers.length }],
       engine: engine ? {
         lastStartedAt: engine.lastStartedAt, lastCompletedAt: engine.lastCompletedAt,
@@ -1581,6 +1584,23 @@ export const operationalStatus = internalQuery({
       } : null,
       countsCappedAt: 101,
     };
+  },
+});
+
+/** A recorded operator stop is not a failed worker. Keep all original records,
+ * fee rights and diagnostics; this never signs, resumes, exits, or claims. */
+export const recordOperatorProgramHold = internalMutation({
+  args: { tokenAddress: v.string(), reason: v.literal("operator_requested_stop") },
+  handler: async (ctx, args) => {
+    const program = await ctx.db.query("automatedFeePrograms").withIndex("by_token", q => q.eq("normalizedTokenAddress", args.tokenAddress.toLowerCase())).unique();
+    if (!program || program.status !== "manual_review" || program.workState === "running"
+      || (program.workLeaseUntil ?? 0) > Date.now()) throw new Error("program cannot be held without review");
+    const runs = await Promise.all((["reserved", "submitted", "uncertain", "deferred", "manual_review"] as const).map(status =>
+      ctx.db.query("automatedFeeRuns").withIndex("by_program_status", q => q.eq("programId", program._id).eq("status", status)).first()));
+    if (runs.some(Boolean)) throw new Error("unresolved fee transactions must be reconciled before an operator hold");
+    await ctx.db.patch(program._id, { operatorDisabledAt: program.operatorDisabledAt ?? Date.now(),
+      operatorDisabledReason: args.reason, nextProcessAt: undefined, workDueAt: undefined, updatedAt: Date.now() });
+    return { held: true, status: program.status, resumed: false };
   },
 });
 

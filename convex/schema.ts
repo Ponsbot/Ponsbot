@@ -151,6 +151,7 @@ export default defineSchema({
     intakeSource: v.optional(v.string()),
     newestSeenPostId: v.optional(v.string()),
     lastPolledAt: v.optional(v.number()),
+    searchCursorRecoveredAt: v.optional(v.number()),
     backlogPaginationToken: v.optional(v.string()),
     backlogNewestPostId: v.optional(v.string()),
     backlogVisitedPaginationTokens: v.optional(v.array(v.string())),
@@ -308,6 +309,8 @@ export default defineSchema({
   }).index("by_key", ["key"]).index("by_owner_created", ["owner", "createdAt"]).index("by_layer", ["layerId"]),
 
   automatedFeePrograms: defineTable({
+    operatorDisabledAt: v.optional(v.number()),
+    operatorDisabledReason: v.optional(v.string()),
     creatorBurnLayerAddress: v.optional(v.string()),
     creatorBurnBps: v.optional(v.number()),
     creatorBurnVerifiedAt: v.optional(v.number()),

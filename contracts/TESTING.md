@@ -1,4 +1,19 @@
-# Private automated-fee testing gates
+# Automated-fee contract testing
+
+Production uses separate legacy and Pons V3 stacks. Never disable or replace an
+existing stack to test a new one. Local tests run without signing, broadcasting,
+or creating a live token. `PonsV3Fees.t.sol` covers the instant-pool vault, and
+`CreatorBurnExecutorV3.t.sol` directly covers V3 native/paired burns, per-token
+hook validation, code changes, approvals, failed buys and donation isolation.
+
+Run `npm run automated-fees:test` for both generations. A deployment must also
+pass application tests, type checking, live read-only configuration checks and
+the production build. A successful simulation is not an executed live launch.
+
+## Historical pre-production procedure
+
+The following describes the original private rollout, not current production
+feature settings. Do not apply these historical flags to a running deployment.
 
 This subsystem must remain invisible and unreachable from normal Pons Bot use while it is under test.
 

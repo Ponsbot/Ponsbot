@@ -57,6 +57,25 @@ function database() {
     scheduler: { runAfter: vi.fn(async (_delay: number, ref: any, args: any) => { scheduled.push({ name: getFunctionName(ref), args }); }) } };
   return ctx;
 }
+
+describe("intentional operator program holds", () => {
+  function heldFixture() {
+    const ctx=database();
+    ctx.rows.automatedFeePrograms=[{_id:"held",tokenAddress:a(20),normalizedTokenAddress:a(20),status:"manual_review",workState:"idle",processingDiagnosticCode:"OLD_FAILURE"}];
+    return ctx;
+  }
+  it("records a stop without resuming processing, moving funds or discarding diagnostics",async()=>{
+    const ctx=heldFixture();
+    expect(await handler(engine.recordOperatorProgramHold)(ctx,{tokenAddress:a(20),reason:"operator_requested_stop"})).toMatchObject({held:true,resumed:false});
+    expect(ctx.rows.automatedFeePrograms[0]).toMatchObject({status:"manual_review",processingDiagnosticCode:"OLD_FAILURE",operatorDisabledReason:"operator_requested_stop"});
+    expect(ctx.scheduled).toHaveLength(0);
+  });
+  it("does not hide unresolved signed or unsigned work behind a hold",async()=>{
+    const ctx=heldFixture();ctx.rows.automatedFeeRuns=[{_id:"run",programId:"held",status:"uncertain",transactionHash:h(1)}];
+    await expect(handler(engine.recordOperatorProgramHold)(ctx,{tokenAddress:a(20),reason:"operator_requested_stop"})).rejects.toThrow("unresolved fee transactions");
+    expect(ctx.rows.automatedFeePrograms[0].operatorDisabledAt).toBeUndefined();
+  });
+});
 describe("verified cap revert recovery", () => {
   function fixture() {
     const ctx = database();

@@ -50,6 +50,7 @@ export const acquire = mutation({
         continue;
       }
       targets.push({ tokenAddress: token, curveAddress: launch.poolAddress, pairToken: launch.pairToken ?? `0x${"0".repeat(40)}`,
+        factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
         graduated: state?.graduated === true || launch.publicGraduated === true,
         poolFee: state?.poolFee, tickSpacing: state?.tickSpacing, job });
     }

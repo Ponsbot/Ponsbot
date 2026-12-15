@@ -8,10 +8,10 @@ import { ponsV4PoolId } from "./lifetime-volume";
 import { quoteDetails } from "./token-market-cap";
 import { WEBSITE_METADATA_TTL_MS } from "./website-refresh-policy";
 import { geckoTokenMarkets } from "./gecko-token-market";
-import { PONS_V3_FACTORY, ponsV3FactoryAbi } from "./pons-v3";
+import { PONS_V3_FACTORY, ponsV3FactoryAbi, isPonsV3Factory } from "./pons-v3";
 
 type Rpc = ReturnType<typeof createPublicClient>;
-export type WebsiteMarketTarget = { tokenAddress: string; curveAddress: string; pairToken: string; graduated: boolean; poolFee?: number; tickSpacing?: number; hook?: `0x${string}` };
+export type WebsiteMarketTarget = { tokenAddress: string; curveAddress: string; pairToken: string; graduated: boolean; poolFee?: number; tickSpacing?: number; hook?: `0x${string}`; factoryAddress?: string; protocolVersion?: number };
 export type WebsiteSnapshot = { tokenAddress: string; observedAt: number; marketCapUsd?: number; marketCapSource?: "gecko" | "onchain"; volume24hUsd?: number; volumeObservedAt?: number; lastTradeAt?: number; graduated?: boolean; poolFee?: number; tickSpacing?: number };
 const factoryAbi = parseAbi([
   "function getLaunchedToken(address token) view returns ((address token,address curve,address deployer,address creatorFeeRecipient,address pairToken,uint256 graduationThreshold,uint24 poolFee,int24 tickSpacing,uint16 creatorTaxBps,bool buybackEnabled,uint8 phase,uint256 sweptQuote,uint256 sweptTokens,uint256 sweptAt,bool exists))",
@@ -75,17 +75,26 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
     return task;
   }
   const hook = () => cached("hook", WEBSITE_METADATA_TTL_MS, () => withRpc(rpc => rpc.readContract({ address: config.factory, abi: factoryAbi, functionName: "memeHook" })));
+  const instant = (target: WebsiteMarketTarget) => target.protocolVersion === 3 || isPonsV3Factory(target.factoryAddress)
+    || /^0x0{40}$/i.test(target.curveAddress);
+  const poolHook = (target: WebsiteMarketTarget) => target.hook ? Promise.resolve(target.hook)
+    : instant(target) ? cached(`hook:${PONS_V3_FACTORY}:${target.tokenAddress.toLowerCase()}`, 60_000,
+      () => withRpc(rpc => rpc.readContract({ address: PONS_V3_FACTORY, abi: ponsV3FactoryAbi, functionName: "hookOf", args: [target.tokenAddress as Address] })))
+      : hook();
   const pools = new Map<string, string>();
   const snapshots = new Map<string, WebsiteSnapshot>();
   const resolved = new Map<string, WebsiteMarketTarget>();
   const resolvePhase = async (target: WebsiteMarketTarget) => {
     const token = target.tokenAddress.toLowerCase();
-    const state = await cached(`phase:${token}`, 60_000, () => withRpc(async rpc => {
-      let result = await rpc.readContract({ address: config.factory, abi: factoryAbi, functionName: "getLaunchedToken", args: [token as Address] });
+    const requestedFactory = (instant(target) ? PONS_V3_FACTORY : target.factoryAddress || config.factory) as Address;
+    const state = await cached(`phase:v3-aware:${requestedFactory.toLowerCase()}:${token}`, 60_000, () => withRpc(async rpc => {
+      let actualFactory = requestedFactory;
+      let result = await rpc.readContract({ address: actualFactory, abi: factoryAbi, functionName: "getLaunchedToken", args: [token as Address] });
       let tokenHook:Address|undefined;
-      if(!result.exists){result=await rpc.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token as Address]});if(result.exists)tokenHook=await rpc.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token as Address]});}
+      if(!result.exists && !isPonsV3Factory(actualFactory)){actualFactory=PONS_V3_FACTORY;result=await rpc.readContract({address:actualFactory,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token as Address]});}
+      if(result.exists && isPonsV3Factory(actualFactory))tokenHook=await rpc.readContract({address:actualFactory,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token as Address]});
       if (!result.exists || (result.phase !== 0 && result.phase !== 2)) throw new Error("token migrating or unavailable");
-      return { curveAddress: result.curve, pairToken: result.pairToken, graduated: result.phase === 2, poolFee: result.poolFee, tickSpacing: result.tickSpacing,hook:tokenHook };
+      return { curveAddress: result.curve, pairToken: result.pairToken, graduated: result.phase === 2, poolFee: result.poolFee, tickSpacing: result.tickSpacing, hook:tokenHook, factoryAddress:actualFactory };
     }));
     snapshots.set(token, { ...snapshots.get(token), tokenAddress: token, observedAt: Date.now(), graduated: state.graduated, poolFee: state.poolFee, tickSpacing: state.tickSpacing });
     return { ...target, ...state };
@@ -95,8 +104,9 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
     let current = target;
     // Gecko is attempted without live reads for known curves. Graduation is
     // independently monitored by the backend; fallback calculations revalidate
-    // phase before touching reserves. Only a missing graduated key needs RPC here.
-    if (target.graduated && (target.poolFee === undefined || target.tickSpacing === undefined)) {
+    // phase before touching reserves. V3 hook identity is per token and must
+    // survive subsequent refreshes even when fee/spacing are already known.
+    if (target.graduated && (target.poolFee === undefined || target.tickSpacing === undefined || instant(target))) {
       try {
         current = await resolvePhase(target);
       } catch { /* Gecko can still answer using the last verified pool; never mark a failed phase check fresh. */ }
@@ -104,7 +114,7 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
     resolved.set(token, current);
     try {
       const pool = current.graduated
-        ? ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, current.hook || await hook())
+        ? ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, await poolHook(current))
         : current.curveAddress;
       pools.set(pool.toLowerCase(), token);
     } catch { /* Missing pool configuration does not discard other tokens. */ }
@@ -163,7 +173,7 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
         const [q, t] = await withRpc(rpc => rpc.readContract({ address: current.curveAddress as Address, abi: curveAbi, functionName: "getReserves" }));
         tokenInQuote = Number(formatUnits(q, quote.decimals)) / Number(formatUnits(t, metadata.decimals));
       } else {
-        const pool = ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, current.hook || await hook());
+        const pool = ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, await poolHook(current));
         const [sqrt] = await withRpc(rpc => rpc.readContract({ address: config.stateView, abi: stateAbi, functionName: "getSlot0", args: [pool as `0x${string}`] }));
         const ratio = (Number(sqrt) / 2 ** 96) ** 2;
         tokenInQuote = (token < current.pairToken.toLowerCase() ? ratio : 1 / ratio) * 10 ** (metadata.decimals - quote.decimals);

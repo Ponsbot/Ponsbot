@@ -1,7 +1,8 @@
-import { feeEnv } from "./pons-fee-stack";
+import { feeEnv, currentFeeVersion } from "./pons-fee-stack";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PONS_V3_FACTORY, isPonsV3Factory, ponsV3FactoryAbi, ponsPoolId, ponsV3LaunchValue, ponsV3OpeningMinimum } from "../pons-v3";
+import { automatedFeeFundingRequirements } from "../automated-fee-funding";
 import { retryFeeInspection, feeSnapshotIncludesReceipt } from "../fee-inspection-retry";
 import { CdpClient } from "@coinbase/cdp-sdk";
 import { createPublicClient, decodeEventLog, decodeFunctionData, encodeAbiParameters, encodeFunctionData, encodePacked, formatEther, formatUnits, keccak256, parseAbi, parseAbiParameters, parseEther, parseTransaction, parseUnits, recoverTransactionAddress, serializeTransaction, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex } from "viem";
@@ -642,7 +643,7 @@ export async function automatedFeeInfrastructureStatus() {
   }
   const control = requiredAddress("AUTOMATED_FEE_CONTROL_ADDRESS");
   const executor = requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS");
-  const ponsFactory = requiredAddress("PONS_V2_FACTORY_ADDRESS");
+  const ponsFactory = currentFeeVersion() === 3 ? PONS_V3_FACTORY : requiredAddress("PONS_V2_FACTORY_ADDRESS");
   const contractAddresses = {
     control, vaultFactory: requiredAddress("AUTOMATED_FEE_VAULT_FACTORY_ADDRESS"),
     vaultImplementation: requiredAddress("AUTOMATED_FEE_VAULT_IMPLEMENTATION_ADDRESS"),
@@ -697,6 +698,7 @@ export async function automatedFeeInfrastructureStatus() {
     && factoryState[5].toLowerCase() === currentPonsFeeEscrow.toLowerCase();
   return {
     chainId, processingEnabled, configurationValid: true,
+    operationalReserveWei: automatedFeeFundingRequirements(await client.getGasPrice()),
     missingConfiguration: [], invalidConfiguration: [],
     productionRequested: feeEnv.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
     processingRequested: feeEnv.AUTOMATED_FEE_SWEEP_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",

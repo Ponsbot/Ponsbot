@@ -552,6 +552,7 @@ export const marketIndexTargets = query({
           return {
             tokenAddress: launch.tokenAddress!,
             curveAddress: launch.poolAddress!,
+            factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
             pairToken:
               launch.pairToken || "0x0000000000000000000000000000000000000000",
             indexedThroughBlock: market?.indexedThroughBlock,
@@ -586,6 +587,7 @@ export const marketCatalogTargets = query({
       return [{
         tokenAddress: launch.tokenAddress,
         curveAddress: launch.poolAddress,
+        factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
         pairToken: launch.pairToken || "0x0000000000000000000000000000000000000000",
         graduated: launch.publicGraduated ?? market?.graduated ?? false,
         poolFee: market?.poolFee,

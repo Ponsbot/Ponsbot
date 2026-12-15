@@ -4,6 +4,7 @@ import { tradingAgentCapabilities } from "../lib/trading-agents/config";
 const botYardXHandler = makeFunctionReference<"action", { postId: string }, { handled: boolean }>("tradingAgentRuntime:handleX");
 import { isPollCommand } from "../lib/polls";
 import { v } from "convex/values";
+import { XReadError, xSearchCursorRepair } from "../lib/x-search-cursor";
 import { parseContextualBuy, resolveContextualBuyToken } from "../lib/contextual-buy";
 import { api, internal } from "./_generated/api";
 import { isFeeAssignmentQuestion, feeQuestionToken, feeAssignmentMessage } from "../lib/fee-assignment-question";
@@ -301,11 +302,9 @@ async function xGet<T>(
     headers: { authorization: await xAuthorization("GET", url, query) },
     signal: AbortSignal.timeout(timeoutMs),
   });
-  const payload = (await response.json().catch(() => ({}))) as T & {
-    detail?: string;
-  };
+  const payload = (await response.json().catch(() => ({}))) as T & { detail?: string; title?: string; errors?: Array<{ message?: string; parameters?: Record<string, unknown> }> };
   if (!response.ok)
-    throw new Error(payload.detail || `X GET failed (${response.status})`);
+    throw new XReadError(response.status, path, payload);
   return payload;
 }
 
@@ -501,9 +500,21 @@ export const preparePollSource = internalMutation({
     if (JSON.stringify(guard.state) !== JSON.stringify(state.intakeSpikeGuard))
       await ctx.db.patch(state._id, { intakeSpikeGuard: guard.state });
     const effectiveFilters = effectiveXIntakeFilters(guard.filters);
-    const patch = intakeSourceTransition(state.intakeSource, effectiveFilters.excludeWalletBalance, now, effectiveFilters.verifiedOnly, effectiveFilters.countries, effectiveFilters.excludeShowMyWallet);
+    const patch = intakeSourceTransition(state.intakeSource, effectiveFilters.excludeWalletBalance, now, effectiveFilters.verifiedOnly, effectiveFilters.countries, effectiveFilters.excludeShowMyWallet)
+      ?? (effectiveFilters.restricted ? xSearchCursorRepair(state, now) : undefined);
     if (patch) await ctx.db.patch(state._id, patch);
     return { ...state, ...patch, intakeSpikeGuard: guard.state, effectiveFilters };
+  },
+});
+
+export const repairExpiredSearchCursor = internalMutation({
+  args: { expectedSinceId: v.string() },
+  handler: async (ctx, { expectedSinceId }) => {
+    const state = await ctx.db.query("xReplyState").withIndex("by_key", q => q.eq("key", "mentions")).unique();
+    const now = Date.now();
+    if (!state || (state.leaseUntil ?? 0) <= now || state.newestSeenPostId !== expectedSinceId) return false;
+    await ctx.db.patch(state._id, xSearchCursorRepair(state, now, true)!);
+    return true;
   },
 });
 
@@ -3361,6 +3372,10 @@ export const pollMentions = internalAction({
           // defeat the operator's explicit read-cost restriction.
           page = await xGet<typeof page>(restrictedIntake ? "/tweets/search/recent" : `/users/${botUserId}/mentions`, query);
         } catch (error) {
+          if (error instanceof XReadError && error.expiredSearchCursor && state?.newestSeenPostId) {
+            const repaired = await ctx.runMutation(internal.xReplies.repairExpiredSearchCursor, { expectedSinceId: state.newestSeenPostId });
+            if (repaired) return { enabled: true, processed: 0, skipped: "expired recent-search cursor recovered" };
+          }
           if (state?.backlogPaginationToken)
             await ctx.runMutation(
               internal.xReplies.recordBacklogPaginationFailure,

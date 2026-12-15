@@ -20,7 +20,7 @@ const missingContracts = Object.entries(status.contractCode ?? {}).filter(([, pr
 const minimumOperationalBalanceWei = 5_000_000_000_000_000n;
 const lowBalances = Object.entries(status.balancesWei ?? {})
   .filter(([role]) => role !== "quoteAuthorizer")
-  .filter(([, value]) => BigInt(String(value)) < minimumOperationalBalanceWei)
+  .filter(([role, value]) => BigInt(String(value)) < BigInt(status.operationalReserveWei?.[role] ?? minimumOperationalBalanceWei))
   .map(([role]) => role);
 
 const infrastructureReady = status.configurationValid === true
@@ -52,6 +52,7 @@ const result = {
   controlMatches: status.controlMatches === true,
   factoryMatches: status.factoryMatches === true,
   lowBalanceRoles: lowBalances,
+  operationalReserveWei: status.operationalReserveWei,
   readyForFinalActivation,
   operational,
   mutationSent: false,
