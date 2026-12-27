@@ -357,7 +357,7 @@ describe("deterministic X wallet replies", () => {
   });
 
   it("explains live creator-fee claims and paired-asset trades", () => {
-    expect(walletHelpMessage("fees")).toContain("claim my fees");
+    expect(walletHelpMessage("fees")).toContain("claim creator fees for $TICKER");
     expect(walletHelpMessage("fees")).not.toContain("not currently supported");
     expect(walletHelpMessage("buy_sell")).toContain("buy $5 of PONSBOT");
     expect(walletHelpMessage("buy_sell")).toContain("sell 0.001 ETH of PONSBOT");

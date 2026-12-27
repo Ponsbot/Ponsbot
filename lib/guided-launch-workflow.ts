@@ -146,15 +146,15 @@ export function guidedLaunchPrompt(phase: GuidedLaunchPhase) {
   const prompts: Record<GuidedLaunchPhase, string> = {
     name: "🚀 First, what is the token name? I’ll ask for the ticker separately next.",
     ticker: "🏷️ Now provide the token ticker. You can include or omit the $.",
-    artwork: "🖼️ Would you like to add artwork? Attach one image in your reply, or reply “no.”",
+    artwork: "🖼️ Attach one PNG, JPEG or WebP under 5 MB, or reply “no” to skip artwork. Free launches cannot proceed without an image.",
     description: "📝 Would you like to add a description? Reply with it, or say “no.”",
     socials: "🌐 Add a website, X profile, and/or Telegram link. Label each one as Website:, X:, or Telegram:, or say “no.”",
     website: "🌐 Would you like to add a website? Reply with the URL, or say “no.”",
     twitter: "𝕏 Would you like to add an X profile? Reply with the X handle or profile URL, or say “no.”",
     telegram: "✈️ Would you like to add Telegram? Reply with a t.me/XXXXX link, or say “no.”",
     pair: "🔗 What should this token be paired with? Reply with ETH or a supported pairing asset, or say “no” for ETH.",
-    dev_buy: "💰 Would you like a developer buy? Reply with an amount such as “$100,” “0.02 ETH,” or an amount of the paired asset, or say “no.”",
-    fees: "💸 Choose where your creator-fee share goes. Reply with @user, a wallet address, “holders,” “buyback and burn 50%,” or “no” to keep it in your Pons Bot wallet.",
+    dev_buy: "💰 Would you like a developer buy? This uses the funded launch flow. Reply with an amount such as “$100,” “0.02 ETH,” or an amount of the paired asset, or say “no.”",
+    fees: "💸 Reply “no” to keep creator fees in your Pons Bot wallet. Or choose @user, a wallet address, “holders,” or “buyback and burn 50%.” These custom choices use the funded launch flow.",
     confirm: "Reply “confirm” to launch, or “cancel.”",
   };
   return prompts[phase];
@@ -162,18 +162,18 @@ export function guidedLaunchPrompt(phase: GuidedLaunchPhase) {
 
 function explanation(phase: GuidedLaunchPhase) {
   const explanations: Record<GuidedLaunchPhase, string> = {
-    name: "The token name is its full display name.",
-    ticker: "The ticker is the short symbol shown with the token. It can contain up to 16 letters or numbers.",
-    artwork: "Artwork is optional website imagery for the token. Attach it directly to this reply; it is not required for launch.",
+    name: "The token name is its full display name. Free launches allow up to 32 characters using letters, digits and single spaces. Special characters must also fit Pons’s on-chain byte limit.",
+    ticker: "The ticker is the short symbol shown with the token. Free launches allow up to 10 letters or digits; funded launches allow up to 16. Special characters must also fit Pons’s on-chain byte limit.",
+    artwork: "Attach your image directly to this reply. Free launches require PNG, JPEG or WebP artwork under 5 MB. Artwork is optional for the funded launch flow.",
     description: "The description is optional text shown with the token and can contain up to 280 characters.",
     socials: "Project links are optional. Websites are normalized to HTTPS, X must be an @handle or profile URL, and Telegram must use a t.me/XXXXX link.",
     website: "The optional website must be a public web address. It will be normalized to HTTPS.",
     twitter: "The optional X link must identify one X profile, either as @user or an x.com profile URL.",
     telegram: "The optional Telegram link must use the t.me/XXXXX format. A bare @handle is not accepted.",
     pair: `ETH is the default pairing asset. Supported Pons pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.`,
-    dev_buy: "A developer buy purchases tokens for your Pons Bot wallet in the launch transaction. It is optional and uses your wallet funds.",
-    fees: "By default, 95% of creator fees go to your Pons Bot wallet and 5% buys back and burns $PONSBOT. You can instead assign your share to another wallet or holders, or use a percentage of it to buy back and burn your launched token.",
-    confirm: "Confirmation submits the launch using the details shown. A launch is an on-chain action and cannot be undone.",
+    dev_buy: "A developer buy purchases tokens for your Pons Bot wallet in the launch transaction. It is optional, uses your wallet funds, and requires the funded launch flow rather than free sponsorship.",
+    fees: "Pons-sponsored launches send creator fees directly to your Pons Bot wallet without the Pons Bot 5% allocation. Funded automated-fee launches keep the 95% recipient and 5% PONSBOT buyback-and-burn setup. Assigning fees to someone else, sharing with holders, or setting creator buyback-and-burn uses the funded launch flow.",
+    confirm: "Confirmation submits the launch using the details shown. Free launches require an eligible new Pons Bot wallet, an image and available Pons sponsorship. Other launches need ETH for the Pons launch fee and gas, plus any developer buy. A launch is an on-chain action and cannot be undone.",
   };
   return explanations[phase];
 }
