@@ -12,7 +12,8 @@ describe("public Pons sponsored launch guidance", () => {
     expect(message).toContain("Other wallets need ETH");
     expect(message).toContain("funded launch flow");
     expect(message).toContain("get started");
-    expect(message).not.toMatch(/verified accounts|all launches are free|em dash|—/i);
+    expect(message).toContain("Verified X accounts");
+    expect(message).not.toMatch(/all launches are free|em dash|—/i);
   });
   it("distinguishes direct fees from existing automated allocations", () => {
     const message = walletHelpMessage("fees");

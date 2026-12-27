@@ -1,6 +1,7 @@
 import { tokenPattern } from "../lib/token-pattern";
 import { claimNewApiReserve, ownerApiReserve } from "./ponsApiWallets";
 import { apiLaunchCompatible, LEGACY_FREE_LAUNCH_MESSAGE } from "../lib/pons-launch-api-policy";
+import { launchAccountRejection, VERIFIED_LAUNCH_REQUIRED_MESSAGE } from "../lib/launch-account-policy";
 import { signerRequest as automatedFeeSignerRequest } from "./automatedFeeEngine";
 import { PONS_V3_FACTORY, PONS_V3_DISTRIBUTOR_FACTORY,selectPonsLaunchVersion } from "../lib/pons-v3";
 import { v } from "convex/values";
@@ -642,13 +643,17 @@ export const getXUserAndWallet = internalQuery({
 });
 
 export const beginWalletProvisioning = internalMutation({
-  args: { xUserId: v.string() },
-  handler: async (ctx, { xUserId }) => {
+  args: { xUserId: v.string(), forLaunch: v.optional(v.boolean()) },
+  handler: async (ctx, { xUserId, forLaunch }) => {
     const user = await ctx.db
       .query("xReplyUsers")
       .withIndex("by_x_user_id", (q) => q.eq("xUserId", xUserId))
       .unique();
     if (!user) throw new Error("X user is not registered");
+    if (forLaunch) {
+      const rejection = launchAccountRejection(user.verified);
+      if (rejection) throw new Error(rejection);
+    }
     if (user.walletId) return { needed: false, walletId: user.walletId };
     // Recover historical bindings before allocating any reserve. Missing user
     // pointers must never turn an old account into a new/free-launch wallet.
@@ -662,9 +667,19 @@ export const beginWalletProvisioning = internalMutation({
       Date.now() - user.updatedAt < PROVISIONING_LEASE_MS
     )
       return { needed: false };
-    await claimNewApiReserve(ctx, xUserId);
+    // Only a first launch request can consume an API reserve. Pin the choice
+    // before calling the signer so retries or competing non-launch/launch
+    // requests cannot change identities after provisioning has started.
+    // Previously assigned API reserves remain canonical on every entry point.
+    const assigned = await ownerApiReserve(ctx, xUserId);
+    const walletProvisioningMode = user.walletProvisioningMode
+      ?? (assigned || forLaunch ? "pons_api" : "regular");
+    if (walletProvisioningMode === "regular" && assigned)
+      throw new Error("canonical API wallet binding mismatch");
+    if (walletProvisioningMode === "pons_api") await claimNewApiReserve(ctx, xUserId);
     await ctx.db.patch(user._id, {
       walletStatus: "provisioning",
+      walletProvisioningMode,
       updatedAt: Date.now(),
     });
     return { needed: true };
@@ -3362,6 +3377,7 @@ export function safeFailure(
 ) {
   const message =
     error instanceof Error ? error.message : "wallet request failed";
+  if (message === VERIFIED_LAUNCH_REQUIRED_MESSAGE) return VERIFIED_LAUNCH_REQUIRED_MESSAGE;
   if (message.includes("PONS_API_WALLET_POOL_EMPTY")) return "⏳ New Pons Bot wallets are temporarily unavailable. Please try again later.";
   if (message.includes("PONS_API_PREVIOUS_OUTCOME_UNCERTAIN")) return "⚠️ An earlier launch's outcome still needs to be verified. I won't send another launch until that check is resolved.";
   if (message.includes("PONS_API_INVALID_IDENTITY")) return "⚠️ For a free launch, use a name of up to 32 letters, digits or single spaces, and a ticker of up to 10 letters or digits. Special characters also have an onchain byte limit. Reply with your corrected launch request.";
@@ -3714,8 +3730,8 @@ async function submit(
 }
 
 export const ensureWallet = internalAction({
-  args: { xUserId: v.string() },
-  handler: async (ctx, { xUserId }): Promise<Doc<"cryptoWallets"> | null> => {
+  args: { xUserId: v.string(), forLaunch: v.optional(v.boolean()) },
+  handler: async (ctx, { xUserId, forLaunch }): Promise<Doc<"cryptoWallets"> | null> => {
     const current = await ctx.runQuery(internal.wallets.getXUserAndWallet, {
       xUserId,
     });
@@ -3730,7 +3746,7 @@ export const ensureWallet = internalAction({
     }
     const reservation = await ctx.runMutation(
       internal.wallets.beginWalletProvisioning,
-      { xUserId },
+      { xUserId, ...(forLaunch ? { forLaunch: true } : {}) },
     );
     if (!reservation.needed) {
       // A concurrent delivery may be provisioning the same idempotent wallet.
@@ -3788,6 +3804,15 @@ export const executeCommand = internalAction({
         )
       : null;
     let command = structured || parseWalletCommand(args.text);
+    // Launch eligibility outranks funding, metadata, pairing and upgrade
+    // notices, and must run before creating or assigning any wallet.
+    const launchUserContext = command.kind === "launch"
+      ? await ctx.runQuery(internal.wallets.getXUserAndWallet, { xUserId: args.xUserId })
+      : null;
+    if (command.kind === "launch") {
+      const rejection = launchAccountRejection(launchUserContext?.user.verified);
+      if (rejection) return { ok: false, message: rejection };
+    }
     // Recheck persisted/model/continuation commands before any wallet mutation
     // or signature, not just when parsing a fresh post.
     if (!walletAmountUnitsMatchText(args.text, command))
@@ -3826,7 +3851,7 @@ export const executeCommand = internalAction({
     } catch (error) {
       return { ok: false, message: safeFailure(error) };
     }
-    const userContext = await ctx.runQuery(internal.wallets.getXUserAndWallet, {
+    const userContext = launchUserContext || await ctx.runQuery(internal.wallets.getXUserAndWallet, {
       xUserId: args.xUserId,
     });
     if (!userContext)
@@ -3841,6 +3866,7 @@ export const executeCommand = internalAction({
     try {
       wallet ||= await ctx.runAction(internal.wallets.ensureWallet, {
         xUserId: args.xUserId,
+        ...(command.kind === "launch" ? { forLaunch: true } : {}),
       });
     } catch (error) {
       return { ok: false, message: safeFailure(error) };
@@ -4167,6 +4193,7 @@ export const executeCommand = internalAction({
         preflightClaimPlan = undefined;
       }
     }
+    const isApiBudgetFallback = command.kind === "launch" && Boolean(reserved.request?.launchApiBudgetFallbackAt);
     if (isValueMovingCommand(command)) {
       const limit = reserved.retried
         ? { allowed: true, count: 0, remaining: null as number | null }
@@ -4254,7 +4281,7 @@ export const executeCommand = internalAction({
         if (command.kind === "launch") {
           // Pin before pair validation: V3-only pairs must not be rejected by
           // the legacy factory, and old prepared requests must stay on V2.
-          const version = wallet.ponsApiReserveId && apiLaunchCompatible(command) ? 3
+          const version = wallet.ponsApiReserveId && apiLaunchCompatible(command) && !isApiBudgetFallback ? 3
             : await ctx.runMutation(internal.wallets.pinLaunchProtocol, { requestId });
           await ctx.runAction(internal.ponsV2.refreshRegistry, {
             identifier: command.pairToken,
@@ -4271,11 +4298,13 @@ export const executeCommand = internalAction({
           internal.registry.runtimeConfig,
           {},
         );
-        if (command.kind === "launch" && wallet.ponsApiReserveId && apiLaunchCompatible(command)) {
-          // No vaults, funding transfers, or funded-launch fallback on this path.
+        if (command.kind === "launch" && wallet.ponsApiReserveId && apiLaunchCompatible(command) && !isApiBudgetFallback) {
+          // A definitive unsent budget refusal may pin a wallet-funded fallback
+          // on this same request. Unknown outcomes and other failures never do.
           await ctx.runAction(internal.ponsApiLaunches.advance, {
             requestId, ...(args.mediaUrl ? { mediaUrl: args.mediaUrl } : {}),
             pairToken: resolveLaunchPair(command.pairToken, registry.pairs),
+            sourceText: args.text,
           });
           const current = await ctx.runQuery(internal.wallets.getWalletRequest, { requestId });
           if (current && ["confirmed", "failed", "rejected", "skipped"].includes(current.status)) return {
@@ -5691,7 +5720,7 @@ export const executeCommand = internalAction({
           const version=await ctx.runMutation(internal.wallets.pinLaunchProtocol,{requestId});
           const pairToken = resolveLaunchPair(command.pairToken,registry.pairs);
           const needsFeeRoute = requiresLaunchFeeRoute({
-            automatedFees: process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
+            automatedFees: !isApiBudgetFallback && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
             enrollment: process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true",
             holderFeeSharing: command.holderFeeSharing,
           });
@@ -5701,7 +5730,7 @@ export const executeCommand = internalAction({
           if(version===3){
             await signerRequest("/v1/transactions/launch-v3-preflight",{ownerAddress:wallet.address,
               pairToken,launchConfigId:process.env.PONS_LAUNCH_CONFIG_ID||"0",requireFeeRoute:needsFeeRoute});
-            if(!command.holderFeeSharing && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase()==="true"
+            if(!isApiBudgetFallback && !command.holderFeeSharing && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase()==="true"
               && process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase()==="true")await verifyCreatorFeeLaunchSetup(3);
           }
         }
@@ -5829,7 +5858,7 @@ export const executeCommand = internalAction({
           const enrollmentPairToken = String(operation.pairToken || "0x0000000000000000000000000000000000000000");
           const automatedPairSupported = /^0x0{40}$/i.test(enrollmentPairToken)
             || AUTOMATED_FEE_PAIR_ROUTES.some((route) => route.pairAsset.toLowerCase() === enrollmentPairToken.toLowerCase());
-          const automatedLaunchRequired = process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
+          const automatedLaunchRequired = !isApiBudgetFallback && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
             && process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true"
             && !(executionCommand as Extract<WalletCommand, { kind: "launch" }>).holderFeeSharing;
           // With production enrollment enabled, every wallet-distribution
@@ -5875,7 +5904,7 @@ export const executeCommand = internalAction({
               creatorBurnLayerSalt: automatedVault.creatorLayerSalt,
             });
           }
-          await applyAutomaticFreeLaunchSponsorship(
+          if (!isApiBudgetFallback) await applyAutomaticFreeLaunchSponsorship(
             ctx,
             wallet,
             args.xUserId,
@@ -6129,7 +6158,7 @@ export const executeCommand = internalAction({
       } catch (error) {
         const rawMessage =
           error instanceof Error ? error.message : "wallet request failed";
-        if (command.kind === "launch" && wallet.ponsApiReserveId) {
+        if (command.kind === "launch" && wallet.ponsApiReserveId && !isApiBudgetFallback) {
           const apiContext = await ctx.runQuery(internal.ponsApiLaunches.context, { requestId });
           if (apiContext.job && !["confirmed", "failed", "review"].includes(apiContext.job.status)) {
             await ctx.runMutation(internal.wallets.updateWalletRequest, { requestId, status: "simulating", workflowStage: "pons_api_launch_pending" });
@@ -6226,6 +6255,8 @@ export const executeCommand = internalAction({
           return { ok: true, message: "", deferred: true, pending: true };
         }
         let baseMessage = safeFailure(error, command.kind, resolvedReplySymbol);
+        if (isApiBudgetFallback && isGasResumePrompt(baseMessage))
+          baseMessage += "\n\nPons's free-launch budget is unavailable, so this launch needs wallet-funded gas and the Pons launch fee.";
         if (command.kind === "launch" && !wallet.ponsApiReserveId && isGasResumePrompt(baseMessage)) baseMessage += `\n\n${LEGACY_FREE_LAUNCH_MESSAGE}`;
         else if (command.kind === "launch" && wallet.ponsApiReserveId && !apiLaunchCompatible(command) && isGasResumePrompt(baseMessage))
           baseMessage += "\n\nThis request includes a developer buy or a custom fee-distribution setting, so it uses wallet-funded launching rather than Pons's free-launch API.";

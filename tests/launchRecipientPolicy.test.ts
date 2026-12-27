@@ -20,7 +20,7 @@ it.each(["@someone", other])("silently rejects the actual X handler for external
   const actions: string[] = [];
   const mutations: string[] = [];
   const current = {
-    user: { username: "grok", xUserId: "trusted-author-id" },
+    user: { username: "grok", xUserId: "trusted-author-id", verified: true },
     interaction: { postId: "123", status: "processing", createdAt: Date.now(),
       text: `@Ponsbotfamily launch Example $EXAMPLE assign fees to ${recipient}`,
       parsedIntentJson: JSON.stringify({ kind: "command", command: { ...launch, feeRecipient: recipient } }) },
@@ -61,7 +61,7 @@ it("rejects at the execution boundary before wallet creation, reservation or sig
   let mutations = 0;
   let actions = 0;
   const ctx = {
-    runQuery: async () => ({ user: { username: "grok" }, wallet: { address: wallet } }),
+    runQuery: async () => ({ user: { username: "grok", verified: true }, wallet: { address: wallet } }),
     runMutation: async () => { mutations++; throw new Error("must not mutate"); },
     runAction: async () => { actions++; throw new Error("must not sign"); },
   };

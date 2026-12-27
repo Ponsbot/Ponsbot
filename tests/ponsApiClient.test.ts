@@ -22,6 +22,32 @@ beforeEach(()=>{
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();});
 describe("Pons API durable client",()=>{
+ it("marks an explicit initial HTTP 429 budget refusal as unsent",async()=>{
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({error:{code:"budget_exhausted"}}),{status:429}));
+  expect(await advanceApiLaunch(request)).toMatchObject({state:"failed",code:"budget_exhausted",budgetRefusedBeforeSend:true});
+ });
+ it.each([
+  {status:503,body:{error:{code:"budget_exhausted"}}},
+  {status:429,body:{error:{code:"daily_limit_reached"}}},
+  {status:429,body:{error:{code:"budget_exhausted"},token}},
+  {status:429,body:{error:{code:"budget_exhausted"},tx_hash:tx}},
+  {status:429,body:{error:{code:"budget_exhausted"},id:"lch_possible"}},
+ ])("does not authorize a funded fallback from ambiguous refusal %j",async({status,body})=>{
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify(body),{status}));
+  expect((await advanceApiLaunch(request)).budgetRefusedBeforeSend).not.toBe(true);
+ });
+ it("permits a known job's definitive budget failure, but not poll errors or transactions",async()=>{
+  m.job.mockResolvedValue(job("lch_original"));
+  const failed={id:"lch_original",status:"failed",error:{code:"budget_exhausted"}};
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(failed)));
+  expect(await advanceApiLaunch(request)).toMatchObject({state:"failed",remoteId:"lch_original",budgetRefusedBeforeSend:true});
+  for(const body of [{...failed,tx_hash:tx},{...failed,token},{...failed,status:"expired"}]){
+   vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(body)));
+   expect((await advanceApiLaunch(request)).budgetRefusedBeforeSend).not.toBe(true);
+  }
+  vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({error:{code:"budget_exhausted"}}),{status:429}));
+  expect(await advanceApiLaunch(request)).toMatchObject({state:"pending",code:"budget_exhausted"});
+ });
  it("uses a stable provider-valid 64-character key with owner/request separation",()=>{
   for(const id of ["x:123:launch","operator:pons-api-smoke:20261227","a".repeat(180),"日本語:"]){
    const value=ponsApiIdempotencyKey("x:123",id);

@@ -1,20 +1,33 @@
 import type { WalletCommand } from "../convex/walletCommands";
+import { VERIFIED_LAUNCH_REQUIRED_MESSAGE } from "./launch-account-policy";
 
 // Portable wire type: Convex must not import the Node/Next signer module, even
 // through a type-only edge in its separate TypeScript project.
 export type ApiAdvanceResult = { remoteId?: string; state: "pending" | "confirmed" | "failed"; code?: string; waitMs?: number;
-  tokenAddress?: string; transactionHash?: string; poolId?: string; positionId?: string; blockNumber?: string; imageUri?: string; pairToken?: string };
+  budgetRefusedBeforeSend?: boolean; tokenAddress?: string; transactionHash?: string; poolId?: string; positionId?: string; blockNumber?: string; imageUri?: string; pairToken?: string };
+
+export function canFundBudgetFallback(job: {status:string;errorCode?:string;checks:number;remoteId?:string}, result: ApiAdvanceResult) {
+  return job.status === "failed" && job.errorCode === "budget_exhausted"
+    && result.state === "failed" && result.code === "budget_exhausted" && result.budgetRefusedBeforeSend === true
+    && !result.tokenAddress && !result.transactionHash
+    // A lost initial response might hide an accepted launch. Only the first
+    // POST's explicit refusal, or an identified job's terminal unsent result,
+    // can authorize spending from the user's wallet instead.
+    && (job.remoteId ? result.remoteId === job.remoteId : !result.remoteId && job.checks === 1);
+}
 
 export const LEGACY_FREE_LAUNCH_MESSAGE = "Only new Pons Bot wallets receive free launches. Send me a DM if you'd like to update your X account with a new wallet.";
 
 // These options need the existing wallet-funded contract workflow. Never omit
-// one, spend user funds as an automatic fallback, or silently launch differently.
+// one or silently launch differently. Wallet-funded fallback is separately
+// authorized only for a definitive, unsent sponsorship-budget refusal.
 export function apiLaunchCompatible(command: Extract<WalletCommand, { kind: "launch" }>) {
   return !command.devBuy && !command.holderFeeSharing && !command.feeRecipient && command.selfBurnBps === undefined;
 }
 
 export function ponsApiFailureMessage(code: string) {
   switch (code) {
+    case "account_not_verified": return VERIFIED_LAUNCH_REQUIRED_MESSAGE;
     case "pair_not_approved": return "⚠️ Pons doesn’t currently support that pairing asset. Reply with a different pairing asset to continue your launch.";
     case "invalid_params": return "⚠️ Pons couldn't accept those launch details. Use a name of up to 32 letters, digits or single spaces, a ticker of up to 10 letters or digits, and an attached image, then reply with your corrected launch request.";
     case "internal_request_invalid": return "⚠️ The free-launch request couldn't be prepared correctly. No token was launched. Please try again shortly.";

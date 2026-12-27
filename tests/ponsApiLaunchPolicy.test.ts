@@ -1,5 +1,5 @@
 import {afterEach,describe,expect,it,vi} from "vitest";
-import {apiLaunchCompatible,apiRetryable,LEGACY_FREE_LAUNCH_MESSAGE,ponsApiFailureMessage} from "../lib/pons-launch-api-policy";
+import {apiLaunchCompatible,apiRetryable,canFundBudgetFallback,LEGACY_FREE_LAUNCH_MESSAGE,ponsApiFailureMessage} from "../lib/pons-launch-api-policy";
 import {encryptPonsApiKey,decryptPonsApiKey} from "../lib/wallet-signer/pons-api-secrets";
 import {normalizeLaunchFeeOptions,parseWalletCommand,validateStructuredWalletCommand} from "../convex/walletCommands";
 import {isGasResumePrompt} from "../lib/x-temporary-reply-policy";
@@ -8,6 +8,20 @@ import {fundingMessage,safeFailure} from "../convex/wallets";
 afterEach(()=>vi.unstubAllEnvs());
 const launch={kind:"launch",launchMode:"pons",name:"Example",symbol:"EXAMPLE"} as const;
 describe("free API launch policy",()=>{
+ it("allows only a first clean budget refusal or an identified terminal unsent job to fall back",()=>{
+  const j={status:"failed",errorCode:"budget_exhausted",checks:1};
+  const r={state:"failed" as const,code:"budget_exhausted",budgetRefusedBeforeSend:true};
+  expect(canFundBudgetFallback(j,r)).toBe(true);
+  expect(canFundBudgetFallback({...j,checks:2},r)).toBe(false);
+  expect(canFundBudgetFallback({...j,checks:5,remoteId:"lch_known"},{...r,remoteId:"lch_known"})).toBe(true);
+  expect(canFundBudgetFallback({...j,remoteId:"lch_known"},{...r,remoteId:"lch_wrong"})).toBe(false);
+  for(const state of ["pending","confirmed","review"])expect(canFundBudgetFallback({...j,status:state},r)).toBe(false);
+  for(const code of ["daily_limit_reached","NETWORK","expired","gas_too_high","unauthorized","unavailable"])
+   expect(canFundBudgetFallback({...j,errorCode:code},{...r,code})).toBe(false);
+  expect(canFundBudgetFallback(j,{...r,budgetRefusedBeforeSend:undefined})).toBe(false);
+  expect(canFundBudgetFallback(j,{...r,transactionHash:"0xhash"})).toBe(false);
+  expect(canFundBudgetFallback(j,{...r,tokenAddress:"0xtoken"})).toBe(false);
+ });
  it("routes an ordinary new-wallet launch to the API",()=>expect(apiLaunchCompatible(launch)).toBe(true));
  it.each([{devBuy:{amount:"1",unit:"usd" as const}},{holderFeeSharing:true},{feeRecipient:"@someone"},{selfBurnBps:5000}])("never silently discards a funded-only option %j",option=>expect(apiLaunchCompatible({...launch,...option})).toBe(false));
  it.each(["expired","reverted","daily_limit_reached","budget_exhausted","unauthorized","idempotency_conflict","duplicate_launch"])("does not automatically resubmit %s",code=>expect(apiRetryable(code)).toBe(false));

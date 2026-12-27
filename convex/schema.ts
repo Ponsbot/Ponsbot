@@ -48,6 +48,7 @@ export default defineSchema({
     hasSuccessfulLaunch: v.optional(v.boolean()),
     firstSuccessfulLaunchAt: v.optional(v.number()),
     walletId: v.optional(v.id("cryptoWallets")),
+    walletProvisioningMode: v.optional(v.union(v.literal("regular"), v.literal("pons_api"))),
     walletStatus: v.union(
       v.literal("none"),
       v.literal("provisioning"),
@@ -203,6 +204,8 @@ export default defineSchema({
     payloadStorageId: v.id("_storage"), payloadHash: v.string(),
     status: v.union(v.literal("prepared"), v.literal("pending"), v.literal("confirmed"), v.literal("failed"), v.literal("review")),
     remoteId: v.optional(v.string()), resultJson: v.optional(v.string()), errorCode: v.optional(v.string()),
+    sourceText: v.optional(v.string()), mediaUrl: v.optional(v.string()),
+    fundedFallbackAt: v.optional(v.number()), fundedFallbackAttempts: v.optional(v.number()),
     leaseUntil: v.optional(v.number()), nextCheckAt: v.number(), checks: v.number(),
     finalizedAt: v.optional(v.number()),
     createdAt: v.number(), updatedAt: v.number(),
@@ -612,6 +615,7 @@ export default defineSchema({
     .index("by_token_address", ["tokenAddress"]),
 
   walletRequests: defineTable({
+    launchApiBudgetFallbackAt: v.optional(v.number()),
     launchProtocolVersion: v.optional(v.union(v.literal(2), v.literal(3))),
     telegramUpdateId: v.optional(v.string()),
     requestId: v.string(),

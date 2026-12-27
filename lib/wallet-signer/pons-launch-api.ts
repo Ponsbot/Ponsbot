@@ -124,12 +124,17 @@ export async function advanceApiLaunch(input: unknown): Promise<ApiAdvanceResult
   // user to rename their token. Never copy raw upstream messages into replies.
   const code = upstreamCode === "invalid_params" && typeof remote?.error?.message === "string"
     && /\bidempotency[ -]key\b/i.test(remote.error.message) ? "internal_request_invalid" : upstreamCode;
-  if (!response.ok) return {state:job.remoteId ? "pending" : "failed",code:code || "unavailable",waitMs:Math.min(3600_000,Math.max(5000,(Number(remote?.error?.retry_after)||15)*1000))};
+  if (!response.ok) return {state:job.remoteId ? "pending" : "failed",code:code || "unavailable",
+    ...(!job.remoteId && response.status===429 && code==="budget_exhausted" && !remote?.id && !remote?.tx_hash && !remote?.token
+      ? {budgetRefusedBeforeSend:true} : {}),
+    waitMs:Math.min(3600_000,Math.max(5000,(Number(remote?.error?.retry_after)||15)*1000))};
   if (!remote?.id || !/^lch_[A-Za-z0-9_-]{1,120}$/.test(remote.id) || (job.remoteId && remote.id !== job.remoteId)) return {state:"pending",code:"RESPONSE_UNVERIFIED",waitMs:30_000};
   if (remote.status === "confirmed") {
     try { return {...await verifyConfirmed(remote,payload,record.address),remoteId:remote.id, imageUri:remote.logo && /^https:\/\//.test(remote.logo) ? remote.logo : undefined}; }
     catch { return {state:"pending",remoteId:remote.id,code:"CONFIRMATION_UNVERIFIED",waitMs:30_000}; }
   }
-  if (["failed","expired"].includes(remote.status || "")) return {state:"failed",remoteId:remote.id,code:code || (remote.status === "expired" ? "expired" : "reverted")};
+  if (["failed","expired"].includes(remote.status || "")) return {state:"failed",remoteId:remote.id,code:code || (remote.status === "expired" ? "expired" : "reverted"),
+    ...(job.remoteId && remote.status==="failed" && code==="budget_exhausted" && !remote.tx_hash && !remote.token
+      ? {budgetRefusedBeforeSend:true} : {})};
   return {state:"pending",remoteId:remote.id,imageUri:remote.logo && /^https:\/\//.test(remote.logo) ? remote.logo : undefined,waitMs:Math.max(2000,Math.min(30_000,remote.poll_after_ms||5000))};
 }

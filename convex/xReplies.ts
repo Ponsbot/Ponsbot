@@ -30,6 +30,7 @@ import { loadReplyMetadata, type ReferencePost } from "../lib/x-reference-metada
 import { loadAuthorProfiles } from "../lib/x-author-profiles";
 import { grokLaunchFeeRejection, GROK_EXTERNAL_LAUNCH_FEES } from "../lib/launch-recipient-policy";
 import { normalizeLaunchFeeOptions } from "./walletCommands";
+import { launchAccountRejection } from "../lib/launch-account-policy";
 import type { WalletCommand } from "./walletCommands";
 import { buyTargetContractReply, NON_INDEXED_BUY_TARGET_MESSAGE } from "../lib/buy-target-policy";
 import { BURNED_TOKEN_CA_MESSAGE } from "../lib/burned-token-inquiry";
@@ -1873,6 +1874,14 @@ export const retryInteraction = internalAction({
         return;
       }
       let guidedLaunchExecution: Extract<GuidedLaunchAdvance, { kind: "execute" }> | null = null;
+      if (guidedLaunchContinuation || (guidedHelp?.operation === "root" && guidedLaunchRequested(directText))) {
+        const rejection = launchAccountRejection(current.user.verified);
+        if (rejection) {
+          await ctx.runMutation(internal.xReplies.updateInteraction, { postId, status: "processing", commandKind: "launch_unverified" });
+          await publishReplyOnce(ctx, rejection, postId, undefined, false, { ok: false, kind: "reply" });
+          return;
+        }
+      }
       if (liquidityRequest) {
         // A first liquidity request is also a wallet-provisioning event, just
         // like other Pons Bot wallet commands. Continuations are idempotent.
@@ -2308,6 +2317,14 @@ export const retryInteraction = internalAction({
         );
         intent = decodePersistedXWalletIntent(bound);
       }
+      if (intent.kind === "command" && intent.command.kind === "launch") {
+        const rejection = launchAccountRejection(current.user.verified);
+        if (rejection) {
+          await ctx.runMutation(internal.xReplies.updateInteraction, { postId, status: "processing", commandKind: "launch_unverified" });
+          await publishReplyOnce(ctx, rejection, postId, undefined, false, { ok: false, kind: "reply" });
+          return;
+        }
+      }
       // Reject only Grok's external launch-fee assignments, without publishing
       // or preparing media, recipient wallets, funding, or a launch transaction.
       if (intent.kind === "command" && intent.command.kind === "launch"
@@ -2489,6 +2506,7 @@ export const retryInteraction = internalAction({
         }
         await ctx.runAction(internal.wallets.ensureWallet, {
           xUserId: current.user.xUserId,
+          ...(intent.command.kind === "launch" ? { forLaunch: true } : {}),
         });
         const recipient =
           intent.command.kind === "send" ||

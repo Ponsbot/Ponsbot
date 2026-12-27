@@ -11,7 +11,7 @@ export const metadata: Metadata = {
 
 const launchDetails = [
   { title: "Trading starts at launch", body: "New launches create a Uniswap pool with permanently locked liquidity immediately. There is no bonding-curve graduation step for new tokens." },
-  { title: "Free launch eligibility", body: "Free launches require an eligible new Pons Bot wallet and available Pons sponsorship. Pons covers its launch fee and the launch gas. Existing wallets keep their current address and use the funded launch flow. Free launches do not cover later trades, fee claims or other transactions." },
+  { title: "Free launch eligibility", body: "Only verified X accounts can launch. Free launches require an eligible new Pons Bot wallet and available Pons sponsorship. Pons covers its launch fee and the launch gas. If Pons's sponsorship budget is exhausted, your launch uses ETH already in your wallet when it can cover the launch fee and gas. Existing wallets keep their current address and use the funded launch flow. Free launches do not cover later trades, fee claims or other transactions." },
   { title: "Choose a name and ticker", body: "Include a name and ticker for your launch." },
   { title: "Add artwork and details", body: "Attach a PNG, JPEG or WebP under 5 MB for a free launch. Free launches accept names up to 32 characters and tickers up to 10, subject to Pons’s character and byte limits. You can also include a description, website, X profile, and Telegram link. Artwork is optional for funded launches." },
   { title: "Select a paired asset", body: `ETH is the default. Published alternatives are: ${PUBLISHED_PAIR_LIST}.` },

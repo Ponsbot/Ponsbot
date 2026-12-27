@@ -3,12 +3,15 @@ import { action, internalAction, internalMutation, internalQuery } from "./_gene
 import { internal } from "./_generated/api";
 import { authorizePonsApiServer } from "./ponsApiWallets";
 import { signerRequest } from "./automatedFeeEngine";
-import { apiRetryable, ponsApiFailureMessage } from "../lib/pons-launch-api-policy";
+import { apiRetryable, canFundBudgetFallback, ponsApiFailureMessage } from "../lib/pons-launch-api-policy";
 import { transactionMessage } from "./wallets";
 import type { WalletCommand } from "./walletCommands";
 import type { ApiAdvanceResult } from "../lib/pons-launch-api-policy";
 import { PONS_V3_FACTORY } from "../lib/pons-v3";
 import { isGuidedHelpPendingCommandKind, withGuidedHelpCompletion } from "../lib/guided-help-workflow";
+import { launchAccountRejection } from "../lib/launch-account-policy";
+import { requireWalletNativeGas } from "../lib/wallet-native-gas";
+import { isGasResumePrompt } from "../lib/x-temporary-reply-policy";
 
 export const context = internalQuery({
   args: {requestId:v.string()},
@@ -35,7 +38,7 @@ export const signerJob = action({
 });
 
 export const save = internalMutation({
-  args:{requestId:v.string(),payloadStorageId:v.id("_storage"),payloadHash:v.string()},
+  args:{requestId:v.string(),payloadStorageId:v.id("_storage"),payloadHash:v.string(),sourceText:v.optional(v.string()),mediaUrl:v.optional(v.string())},
   handler:async(ctx,args)=>{
     const request=await ctx.db.query("walletRequests").withIndex("by_request_id",q=>q.eq("requestId",args.requestId)).unique();
     const wallet=request && await ctx.db.get(request.walletId);
@@ -69,7 +72,8 @@ export const storeResult = internalMutation({
     const result=JSON.parse(args.resultJson) as ApiAdvanceResult;
     const prior=job.resultJson?JSON.parse(job.resultJson) as ApiAdvanceResult:null;
     const provisional=result.state==="failed" && apiRetryable(result.code||"")?"pending":result.state;
-    const status=provisional==="pending" && job.checks>=240?"review":provisional;
+    const ambiguousBudgetRefusal=result.code==="budget_exhausted" && !job.remoteId && !result.remoteId && job.checks>1;
+    const status=ambiguousBudgetRefusal || (provisional==="pending" && job.checks>=240)?"review":provisional;
     const nextCheckAt=Date.now()+Math.max(job.checks>30?60_000:5000,Math.min(3600_000,result.waitMs||15_000));
     await ctx.db.patch(job._id,{status,remoteId:result.remoteId||job.remoteId,errorCode:result.code,
       resultJson:JSON.stringify({...result,imageUri:result.imageUri||prior?.imageUri}),leaseUntil:undefined,nextCheckAt,updatedAt:Date.now()});
@@ -81,7 +85,7 @@ export const storeResult = internalMutation({
 });
 
 export const advance = internalAction({
-  args:{requestId:v.string(),mediaUrl:v.optional(v.string()),pairToken:v.optional(v.string())},
+  args:{requestId:v.string(),mediaUrl:v.optional(v.string()),pairToken:v.optional(v.string()),sourceText:v.optional(v.string())},
   handler:async(ctx,args):Promise<void>=>{
     let current=await ctx.runQuery(internal.ponsApiLaunches.context,{requestId:args.requestId});
     if(!current.job){
@@ -95,7 +99,8 @@ export const advance = internalAction({
       },60_000);
       const payloadStorageId=await ctx.storage.store(new Blob([prepared.payloadJson],{type:"application/json"}));
       let id;
-      try { id=await ctx.runMutation(internal.ponsApiLaunches.save,{requestId:args.requestId,payloadStorageId,payloadHash:prepared.payloadHash}); }
+      try { id=await ctx.runMutation(internal.ponsApiLaunches.save,{requestId:args.requestId,payloadStorageId,payloadHash:prepared.payloadHash,
+        ...(args.sourceText?{sourceText:args.sourceText}:{}),mediaUrl:args.mediaUrl}); }
       catch(error){ await ctx.storage.delete(payloadStorageId); throw error; }
       current=await ctx.runQuery(internal.ponsApiLaunches.context,{requestId:args.requestId});
       if(current.job?._id===id && current.job.payloadStorageId!==payloadStorageId)await ctx.storage.delete(payloadStorageId);
@@ -118,12 +123,31 @@ export const tick = internalAction({
     if(cancelled || revoked){
       await ctx.runMutation(internal.ponsApiLaunches.abandon,{requestId});return;
     }
+    // Track already submitted launches to completion, but never send a new
+    // POST from an unverified account, including jobs queued before rollout.
+    if(!job.remoteId && await ctx.runMutation(internal.ponsApiLaunches.rejectUnverified,{requestId})) {
+      await ctx.runAction(internal.ponsApiLaunches.finish,{requestId});return;
+    }
     const acquired=await ctx.runMutation(internal.ponsApiLaunches.lease,{requestId});
     if(!acquired)return;
     let result:ApiAdvanceResult;
     try{result=await signerRequest<ApiAdvanceResult>("/v1/launch-api/advance",{requestId,ownerReference:`x:${wallet.ownerXUserId}`,walletRef:wallet.address},90_000);}
     catch{result={state:"pending",code:"NETWORK",waitMs:20_000};}
     await ctx.runMutation(internal.ponsApiLaunches.storeResult,{requestId,leaseUntil:acquired.leaseUntil,resultJson:JSON.stringify(result)});
+  },
+});
+
+export const rejectUnverified = internalMutation({
+  args:{requestId:v.string()},
+  handler:async(ctx,{requestId})=>{
+    const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
+    if(!job || job.remoteId || (job.leaseUntil||0)>Date.now() || ["confirmed","failed","review"].includes(job.status))return false;
+    const user=await ctx.db.query("xReplyUsers").withIndex("by_x_user_id",q=>q.eq("xUserId",job.ownerXUserId)).unique();
+    if(!launchAccountRejection(user?.verified))return false;
+    const status=job.checks>0?"review":"failed";
+    await ctx.db.patch(job._id,{status,errorCode:"account_not_verified",leaseUntil:undefined,nextCheckAt:Date.now(),
+      resultJson:JSON.stringify({state:"failed",code:"account_not_verified"}),updatedAt:Date.now()});
+    return true;
   },
 });
 
@@ -136,6 +160,102 @@ export const abandon=internalMutation({args:{requestId:v.string()},handler:async
     leaseUntil:undefined,finalizedAt:Date.now(),updatedAt:Date.now()});
 }});
 
+export const beginBudgetFallback = internalMutation({
+  args:{requestId:v.string()},
+  handler:async(ctx,{requestId})=>{
+    const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
+    const request=await ctx.db.query("walletRequests").withIndex("by_request_id",q=>q.eq("requestId",requestId)).unique();
+    if(!job || !request || request.kind!=="launch" || job.finalizedAt || job.walletId!==request.walletId || job.ownerXUserId!==request.ownerXUserId)return false;
+    if(job.fundedFallbackAt)return request.launchApiBudgetFallbackAt===job.fundedFallbackAt;
+    if(!job.sourceText || !job.mediaUrl || !["accepted","simulating"].includes(request.status)
+      || /operator.cancel|operator_cancel|cancelled_by_operator/i.test(request.diagnosticCode||""))return false;
+    const result=JSON.parse(job.resultJson||"{}") as ApiAdvanceResult;
+    if(!canFundBudgetFallback(job,result))return false;
+    const user=await ctx.db.query("xReplyUsers").withIndex("by_x_user_id",q=>q.eq("xUserId",request.ownerXUserId)).unique();
+    if(launchAccountRejection(user?.verified))return false;
+    if(await ctx.db.query("walletTransactions").withIndex("by_request_id",q=>q.eq("requestId",requestId)).unique())return false;
+    const now=Date.now();
+    await ctx.db.patch(request._id,{launchApiBudgetFallbackAt:now,launchProtocolVersion:3,status:"simulating",
+      workflowStage:"pons_api_budget_wallet_fallback",safeError:undefined,finalMessage:undefined,updatedAt:now});
+    await ctx.db.patch(job._id,{fundedFallbackAt:now,nextCheckAt:now,leaseUntil:undefined,updatedAt:now});
+    return true;
+  },
+});
+
+export const leaseBudgetFallback = internalMutation({
+  args:{requestId:v.string()},
+  handler:async(ctx,{requestId})=>{
+    const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
+    const now=Date.now();
+    if(!job?.fundedFallbackAt || job.finalizedAt || (job.leaseUntil||0)>now || job.nextCheckAt>now)return null;
+    const request=await ctx.db.query("walletRequests").withIndex("by_request_id",q=>q.eq("requestId",requestId)).unique();
+    if(!request || request.launchApiBudgetFallbackAt!==job.fundedFallbackAt)return null;
+    if((job.fundedFallbackAttempts||0)>=240){
+      const message="⚠️ I couldn't verify the final outcome of this launch. I won't send another launch while its outcome is uncertain. Check your wallet's launch history before trying again.";
+      if(!["confirmed","failed","rejected","skipped"].includes(request.status))await ctx.db.patch(request._id,{
+        status:"rejected",finalMessage:message,safeError:message,diagnosticCode:"FUNDED_LAUNCH_OUTCOME_UNCERTAIN",updatedAt:now});
+      return {leaseUntil:0};
+    }
+    const leaseUntil=now+600_000;
+    await ctx.db.patch(job._id,{leaseUntil,fundedFallbackAttempts:(job.fundedFallbackAttempts||0)+1,updatedAt:now});
+    return {leaseUntil};
+  },
+});
+
+export const releaseBudgetFallback = internalMutation({
+  args:{requestId:v.string(),leaseUntil:v.number()},
+  handler:async(ctx,{requestId,leaseUntil})=>{
+    const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
+    if(!job || job.leaseUntil!==leaseUntil)return;
+    const nextCheckAt=Date.now()+20_000;
+    await ctx.db.patch(job._id,{leaseUntil:undefined,nextCheckAt,updatedAt:Date.now()});
+    if(!job.finalizedAt)await ctx.scheduler.runAfter(20_000,internal.ponsApiLaunches.finish,{requestId});
+  },
+});
+
+export const resumeBudgetFallback = internalAction({
+  args:{requestId:v.string()},
+  handler:async(ctx,{requestId}):Promise<void>=>{
+    const {request,job}=await ctx.runQuery(internal.ponsApiLaunches.context,{requestId});
+    if(!job?.fundedFallbackAt || job.finalizedAt || !job.sourceText || !job.mediaUrl
+      || request.launchApiBudgetFallbackAt!==job.fundedFallbackAt)return;
+    const lease=await ctx.runMutation(internal.ponsApiLaunches.leaseBudgetFallback,{requestId});
+    if(!lease)return;
+    if(!lease.leaseUntil){await ctx.runAction(internal.ponsApiLaunches.finish,{requestId});return;}
+    try{
+      const pending=await ctx.runQuery(internal.wallets.getReconciliationContext,{requestId});
+      if(pending?.transaction && ["prepared","broadcast"].includes(pending.transaction.status)){
+        await ctx.runAction(internal.wallets.reconcileTransaction,{requestId});
+      }else if(!["confirmed","failed","rejected","skipped"].includes(pending?.request.status||request.status)){
+        const result=await ctx.runAction(internal.wallets.executeCommand,{requestId,sourcePostId:request.sourcePostId,
+          xUserId:request.ownerXUserId,source:request.source||"x",channel:request.channel||"x_reply",
+          text:job.sourceText,mediaUrl:job.mediaUrl,parsedCommandJson:request.normalizedJson,
+          ...(request.telegramUpdateId?{telegramUpdateId:request.telegramUpdateId}:{})});
+        const after=await ctx.runQuery(internal.wallets.getWalletRequest,{requestId});
+        if(!result.pending && !result.deferred && !["confirmed","failed","rejected","skipped"].includes(after?.status||""))
+          await ctx.runMutation(internal.wallets.updateWalletRequest,{requestId,status:result.ok?"confirmed":"failed",finalMessage:result.message});
+      }
+      await ctx.runAction(internal.ponsApiLaunches.finish,{requestId});
+    }finally{await ctx.runMutation(internal.ponsApiLaunches.releaseBudgetFallback,{requestId,leaseUntil:lease.leaseUntil});}
+  },
+});
+
+export const bindFallbackGasResume = internalMutation({
+  args:{requestId:v.string()},
+  handler:async(ctx,{requestId})=>{
+    const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
+    const request=await ctx.db.query("walletRequests").withIndex("by_request_id",q=>q.eq("requestId",requestId)).unique();
+    if(!job?.fundedFallbackAt || !job.sourceText || !request || (request.source||"x")!=="x"
+      || request.launchApiBudgetFallbackAt!==job.fundedFallbackAt || !request.finalMessage || !isGasResumePrompt(request.finalMessage))return;
+    const interaction=await ctx.db.query("xReplyInteractions").withIndex("by_post_id",q=>q.eq("postId",request.sourcePostId)).unique();
+    if(!interaction || interaction.authorXUserId!==request.ownerXUserId || interaction.responsePostId || interaction.publicationQueued
+      || interaction.commandKind==="operator_cancelled")return;
+    await ctx.db.patch(interaction._id,{status:"processing",safeError:request.finalMessage,
+      parsedIntentJson:JSON.stringify({kind:"command",command:JSON.parse(request.normalizedJson)}),...(job.mediaUrl?{mediaUrl:job.mediaUrl}:{}),
+      guidedHelpStateJson:JSON.stringify({type:"gas_resume",sourceText:job.sourceText.slice(0,800),explicitMentionAuthorized:true}),updatedAt:Date.now()});
+  },
+});
+
 export const finish = internalAction({
   args:{requestId:v.string()},
   handler:async(ctx,{requestId}):Promise<void>=>{
@@ -146,7 +266,20 @@ export const finish = internalAction({
     }
     const command=JSON.parse(request.normalizedJson) as Extract<WalletCommand,{kind:"launch"}>;
     const result=JSON.parse(job.resultJson||"{}") as ApiAdvanceResult;
-    if(job.status==="confirmed" && result.transactionHash && result.tokenAddress && result.poolId && result.positionId){
+    if(job.fundedFallbackAt){
+      if(!["confirmed","failed","rejected","skipped"].includes(request.status)){
+        if((job.leaseUntil||0)<=Date.now())await ctx.scheduler.runAfter(Math.max(0,job.nextCheckAt-Date.now()),internal.ponsApiLaunches.resumeBudgetFallback,{requestId});
+        return;
+      }
+    }else if(job.sourceText && job.mediaUrl && canFundBudgetFallback(job,result)){
+      let funded=false;
+      try{funded=(await requireWalletNativeGas(wallet.address))>0n;}catch{/* No balance proof means no automatic spending. */}
+      if(funded && await ctx.runMutation(internal.ponsApiLaunches.beginBudgetFallback,{requestId})){
+        await ctx.scheduler.runAfter(1000,internal.ponsApiLaunches.resumeBudgetFallback,{requestId});return;
+      }
+      const message=ponsApiFailureMessage("budget_exhausted");
+      await ctx.runMutation(internal.wallets.updateWalletRequest,{requestId,status:"failed",finalMessage:message,safeError:message,diagnosticCode:"PONS_API_budget_exhausted"});
+    }else if(job.status==="confirmed" && result.transactionHash && result.tokenAddress && result.poolId && result.positionId){
       await ctx.runMutation(internal.wallets.recordConfirmedExecution,{
         requestId,walletId:wallet._id,to:PONS_V3_FACTORY,valueWei:"0",callKind:"pons_api_launch",transactionHash:result.transactionHash,blockNumber:result.blockNumber,
         launch:{launchViaApi:true,protocolVersion:3,factoryAddress:PONS_V3_FACTORY,poolId:result.poolId,sourcePostId:request.sourcePostId,ownerXUserId:request.ownerXUserId,
@@ -171,6 +304,9 @@ export const finish = internalAction({
         && !current.interaction.responsePostId && !current.interaction.publicationQueued
         && !["completed","rejected","publishing"].includes(current.interaction.status) && final?.finalMessage){
         const ok=final.status==="confirmed";
+        if(job.fundedFallbackAt && !ok && isGasResumePrompt(final.finalMessage) && job.sourceText){
+          await ctx.runMutation(internal.ponsApiLaunches.bindFallbackGasResume,{requestId});
+        }
         const text=ok && isGuidedHelpPendingCommandKind(current.interaction.commandKind)?withGuidedHelpCompletion(final.finalMessage):final.finalMessage;
         await ctx.runMutation(internal.xReplyQueue.enqueue,{key:request.sourcePostId,postId:request.sourcePostId,text,ok,kind:ok?"guided_execution":"reply",allowLong:true});
       }

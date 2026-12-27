@@ -14,11 +14,18 @@ CDP admin witness and each reserve account, rechecks `/v1/account/limits`, and
 requires the deployed Pons signer to decrypt and independently verify each key.
 Only encrypted keys are sent to Convex; the local DPAPI inventory is unchanged.
 
-The first imported reserve enables allocation for subsequent new-wallet creation.
-Until then, deployment alone preserves the previous provisioning behavior. Once
-the pool exists, exhaustion returns an availability message, never silently
-creates a different unfunded wallet. The normal X, linked Telegram, website and
-guided-wallet entry points all reach `ensureWallet`.
+The first imported reserve enables allocation when a user without a wallet
+first requests a launch. Other wallet-creation events (wallet/balance requests,
+trades, recipient creation, liquidity, Telegram linking and website sign-in)
+create a regular Pons Bot wallet and do not consume a reserve. A later launch
+never replaces that regular wallet; the existing funded launch and insufficient-
+funds upgrade guidance remain in place.
+Until import, deployment alone preserves the previous provisioning behavior. Once
+the pool exists, launch-first exhaustion returns an availability message, never
+silently creates a different unfunded wallet. All entry points reach `ensureWallet`;
+only actual launch execution passes `forLaunch: true`. The initial provisioning
+mode is persisted before the signer call, so failures, lease expiry and competing
+request types cannot switch a regular wallet to a reserve or vice versa.
 
 The serializable provisioning mutation claims a reserve for one X user. A retry
 keeps that assignment forever; reserves are not recycled or rotated for quotas.
@@ -52,6 +59,13 @@ rotate that secret without migrating both existing deterministic wallet identiti
 and encrypted API records. Raw keys never appear in public responses or logs.
 
 ## Launch execution
+
+Only verified X accounts may launch, through either the sponsored or funded path.
+Unverified launch requests receive the verified-account notice before wallet
+allocation, gas simulation, fee configuration, pairing or artwork preparation.
+Guided launch starts and continuations enforce the same rule. The API worker
+rechecks before submitting an unsent job; already submitted launches continue to
+be reconciled and confirmed rather than being abandoned or resubmitted.
 
 An eligible reserve-backed wallet uses the Pons Launch API for ordinary launches,
 supported pairing assets, creator tax (0–10%), native Pons buyback, and social links.
@@ -95,7 +109,25 @@ recipient/holder distributor or Pons Bot self-burn layer field. Requests contain
 these options continue through the existing wallet-funded contract workflow,
 including its existing validations and fee configuration. They are not silently
 omitted or converted to a taxed later market purchase. This includes explicit
-`selfBurnBps: 0` requests. No API error triggers a funded launch as a fallback.
+`selfBurnBps: 0` requests. The sole automatic funded fallback is a definitive
+`budget_exhausted` refusal that proves the API launch was not sent: either the
+first POST returned a clean budget refusal, or the identified remote job ended
+failed for budget exhaustion with no token or transaction. Other API errors,
+lost/uncertain responses, timeouts and daily wallet quotas never trigger it.
+
+For this fallback, a fresh positive native-ETH balance is required before the
+original request is pinned to the funded V3 path. The existing simulation then
+checks the actual launch fee and gas before signing. Zero/unavailable balances
+retain the budget-unavailable response; insufficient funded balances get the
+normal funding/resume instructions with budget context. No creator fees are
+claimed, assets sold, or external sponsorship grants sent. The fallback retains
+the original metadata, pairing, native buyback settings and direct creator-fee
+recipient; it must not enroll an automated vault or add its 5% allocation.
+The original request ID, persisted prediction, execution lease and transaction
+reconciliation are reused. A durable worker handles delayed budget failures and
+publishes only the final ordinary confirmation or failure, never an intermediate
+budget error followed by a second launch. Already finalized old requests are not
+revived.
 
 Legacy insufficient-ETH launch responses retain their simulated estimate, wallet
 link and working resume continuation, followed by exactly:
