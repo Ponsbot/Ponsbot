@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { zeroAddress, type Address } from "viem";
 import { requireWalletNativeGas } from "../lib/wallet-native-gas";
+import { PONS_V3_FACTORY, PONS_V3_DISTRIBUTOR_FACTORY } from "../lib/pons-v3";
 vi.mock("../lib/wallet-signer/pricing", () => ({ ethUsdPrice: vi.fn(async () => 2000) }));
 const mock = vi.hoisted(() => ({ readContract: vi.fn(), getBlockNumber: vi.fn(), account: vi.fn(), sign: vi.fn() }));
 vi.mock("viem", async original => ({ ...await original<typeof import("viem")>(), createPublicClient: () => mock }));
@@ -32,6 +33,68 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 describe("legacy fee signer wiring", () => {
+  it("finds native new-factory escrow fees even without indexed token candidates", async () => {
+    const read = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(args => args.functionName === "feeEscrow"
+      ? args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase() ? a(15) : a(5)
+      : args.functionName === "balanceOf" ? args.address === a(15) ? 10n ** 15n : 0n : read(args));
+    const { feeClaimPlan } = await import("../lib/wallet-signer/service");
+    expect(await feeClaimPlan([], owner, factory, undefined, true)).toMatchObject({ hasClaimableFees: true, claimableUsd: 2,
+      claimTargets: [{ factoryAddress: PONS_V3_FACTORY, pairToken: zeroAddress }] });
+    expect(mock.sign).not.toHaveBeenCalled(); expect(requireWalletNativeGas).not.toHaveBeenCalled();
+  });
+  it("plans both native escrows without double counting a shared escrow", async () => {
+    const { feeClaimPlan } = await import("../lib/wallet-signer/service");
+    escrowAmount = 10n ** 15n;
+    expect(await feeClaimPlan([], owner, factory, undefined, true)).toMatchObject({ claimableUsd: 2,
+      claimTargets: [{ factoryAddress: factory, pairToken: zeroAddress }] });
+    const read = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(args => args.functionName === "feeEscrow" && args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase() ? a(15) : read(args));
+    expect(await feeClaimPlan([], owner, factory, undefined, true)).toMatchObject({ claimableUsd: 4,
+      claimTargets: [{ factoryAddress: factory, pairToken: zeroAddress }, { factoryAddress: PONS_V3_FACTORY, pairToken: zeroAddress }] });
+  });
+  it("includes new paired-asset escrow claims in an all-fees request, once per asset", async () => {
+    const read = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(args => {
+      if (args.functionName === "getLaunchedToken") return { exists: args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase(), curve: zeroAddress,
+        creatorFeeRecipient: owner, pairToken: a(8), phase: 2 };
+      if (args.functionName === "hookOf") return a(9);
+      if (args.functionName === "balanceOf") return 0n;
+      if (args.functionName === "balanceOfToken") return 10n ** 18n;
+      return read(args);
+    });
+    const { feeClaimPlan } = await import("../lib/wallet-signer/service");
+    expect(await feeClaimPlan([token, a(12)], owner, factory, undefined, true)).toMatchObject({ tokenAddresses: [], hasClaimableFees: true, claimableUsd: 2,
+      claimTargets: [{ factoryAddress: PONS_V3_FACTORY, pairToken: a(8), tokenAddress: token.toLowerCase() }] });
+    expect(mock.readContract.mock.calls.filter(([r]) => r.functionName === "quoteFeeBalance")).toHaveLength(0);
+  });
+  it("does not qualify two sub-dollar escrows by adding them together", async () => {
+    const read = mock.readContract.getMockImplementation()!;
+    escrowAmount = 300000000000000n;
+    mock.readContract.mockImplementation(args => args.functionName === "feeEscrow" && args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase() ? a(15) : read(args));
+    const { feeClaimPlan } = await import("../lib/wallet-signer/service");
+    expect(await feeClaimPlan([], owner, factory, undefined, true)).toMatchObject({ claimableUsd: 1.2, hasClaimableFees: false, claimTargets: [] });
+  });
+  it("fails closed when new-escrow discovery fails rather than reporting no fees", async () => {
+    const read = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(args => args.functionName === "feeEscrow" && args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase()
+      ? Promise.reject(new Error("V3 RPC unavailable")) : read(args));
+    const { feeClaimPlan } = await import("../lib/wallet-signer/service");
+    await expect(feeClaimPlan([], owner, factory, undefined, true)).rejects.toThrow("V3 RPC unavailable");
+    expect(mock.sign).not.toHaveBeenCalled();
+  });
+  it("routes new-token holder and fee-rights lookup through the actual factory", async () => {
+    const read = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(args => {
+      if (args.functionName === "getLaunchedToken") return { exists: args.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase(), curve: zeroAddress,
+        creatorFeeRecipient: owner, deployer: a(12), pairToken: zeroAddress, phase: 2 };
+      if (args.functionName === "hookOf") return a(9);
+      if (args.functionName === "distributorOf") return args.address === PONS_V3_DISTRIBUTOR_FACTORY ? a(18) : zeroAddress;
+      return read(args);
+    });
+    const { holderDistributorInfo } = await import("../lib/wallet-signer/service");
+    expect(await holderDistributorInfo(token, a(17), factory)).toMatchObject({ exists: true, creatorFeeRecipient: owner, distributor: a(18) });
+  });
   it("does not report no fees when a token lookup fails", async () => {
     const { feeClaimPlan } = await import("../lib/wallet-signer/service");
     mock.readContract.mockRejectedValue(new Error("RPC unavailable"));

@@ -5,6 +5,8 @@ import * as legacyClaims from "../convex/legacyClaims";
 import * as automatedFeeClaimInfo from "../convex/automatedFeeClaimInfo";
 import { canSkipUnsubmittedSweep, legacyClaimSigningKey, LEGACY_CLAIM_SUPERSEDED, resumableLegacyClaim, storedClaimWorkflow } from "../lib/legacy-claim-workflow";
 import { withClaimLpFeeOffer } from "../lib/guided-help-workflow";
+import { creatorEscrowChildRequestId, storedCreatorEscrowTargets } from "../lib/creator-escrow-claims";
+import { PONS_V3_FACTORY } from "../lib/pons-v3";
 
 const a = (n: number) => `0x${n.toString(16).padStart(40, "0")}`;
 const h = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
@@ -89,6 +91,32 @@ beforeEach(() => {
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); vi.restoreAllMocks(); });
 
 describe("legacy claim continuations", () => {
+  it.each(["x", "terminal"] as const)("claims old and new escrows as durable, non-repeated children on %s", async source => {
+    const f = fixture(source, []);
+    const targets = [{ factoryAddress: a(9), pairToken: a(0) }, { factoryAddress: PONS_V3_FACTORY, pairToken: a(0) }];
+    const success = f.fetcher.getMockImplementation()!;
+    f.fetcher.mockImplementation(async (url, options) => String(url).endsWith("/claim-plan")
+      ? new Response(JSON.stringify({ tokenAddresses: [], hasClaimableFees: true, claimTargets: targets })) : success(url, options));
+    expect(await handler(wallets.executeCommand)(f.ctx, f.args)).toMatchObject({ pending: true });
+    expect(f.executions).toHaveLength(1);
+    const root = f.rows.walletRequests.find(r => r.requestId === f.args.requestId);
+    expect(storedCreatorEscrowTargets(root)?.cursor).toBe(1);
+    // A continuation must use the saved targets even if a fresh plan changes.
+    expect(await handler(wallets.executeCommand)(f.ctx, f.args)).toMatchObject({ ok: true });
+    expect(f.executions.map(e => e.operation.factoryAddress.toLowerCase())).toEqual(targets.map(t => t.factoryAddress.toLowerCase()));
+    expect(root.finalMessage).toContain(h(1)); expect(root.finalMessage).toContain(h(2));
+    expect(storedCreatorEscrowTargets(root)?.cursor).toBe(2);
+    await handler(wallets.executeCommand)(f.ctx, f.args);
+    expect(f.executions).toHaveLength(2);
+  });
+  it("will not advance an escrow claim past an unconfirmed or wrong-owner child", async () => {
+    const f = fixture("terminal", []), target = { factoryAddress: PONS_V3_FACTORY, pairToken: a(0) };
+    const root = f.seed({ claimEscrowPlanJson: JSON.stringify([target]), claimEscrowCursor: 0 });
+    await expect(handler(wallets.advanceCreatorEscrowClaim)(f.ctx, { requestId: f.args.requestId, expectedCursor: 0 })).rejects.toThrow("not confirmed");
+    f.rows.walletRequests.push({ _id: "child", requestId: creatorEscrowChildRequestId(f.args.requestId, target), walletId: "other", ownerXUserId: "456", status: "confirmed", transactionHash: h(1) });
+    await expect(handler(wallets.advanceCreatorEscrowClaim)(f.ctx, { requestId: f.args.requestId, expectedCursor: 0 })).rejects.toThrow("not confirmed");
+    expect(root.claimEscrowCursor).toBe(0);
+  });
   it.each(["x", "terminal"] as const)("checks empty creator fees before gas and offers LP fees on %s", async source => {
     const f = fixture(source, [], true);
     const success = f.fetcher.getMockImplementation()!;

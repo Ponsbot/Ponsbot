@@ -2,7 +2,8 @@ import { feeEnv, currentFeeVersion, withPonsFeeVersion } from "./pons-fee-stack"
 import { ponsApiOwnerBinding } from "./owner-binding";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { PONS_V3_FACTORY, isPonsV3Factory, ponsV3FactoryAbi, ponsPoolId, ponsV3LaunchValue, ponsV3OpeningMinimum } from "../pons-v3";
+import { PONS_V3_FACTORY, PONS_V3_DISTRIBUTOR_FACTORY, isPonsV3Factory, ponsV3FactoryAbi, ponsPoolId, ponsV3LaunchValue, ponsV3OpeningMinimum } from "../pons-v3";
+import type { CreatorEscrowClaimTarget } from "../creator-escrow-claims";
 import { automatedFeeFundingRequirements } from "../automated-fee-funding";
 import { retryFeeInspection, feeSnapshotIncludesReceipt } from "../fee-inspection-retry";
 import { CdpClient } from "@coinbase/cdp-sdk";
@@ -2677,16 +2678,15 @@ export async function prepareLaunchAddresses(request: ExecutionRequest) {
 }
 
 export async function holderDistributorInfo(token: Address, distributorFactoryAddress: Address, ponsFactoryAddress: Address) {
-  const [distributor, launched] = await Promise.all([
-    rpcClient().readContract({ address: distributorFactoryAddress, abi: holderDistributorFactoryAbi, functionName: "distributorOf", args: [token] }),
-    rpcClient().readContract({ address: ponsFactoryAddress, abi: ponsFactoryAbi, functionName: "getLaunchedToken", args: [token] }),
-  ]);
+  const launched = await resolveActivePonsCurve(token, ponsFactoryAddress, true);
+  const actualDistributor = isPonsV3Factory(launched?.factory) ? PONS_V3_DISTRIBUTOR_FACTORY : distributorFactoryAddress;
+  const distributor = await rpcClient().readContract({ address: actualDistributor, abi: holderDistributorFactoryAbi, functionName: "distributorOf", args: [token] });
   return {
     distributor: distributor === zeroAddress ? null : distributor,
-    creatorFeeRecipient: launched.exists ? launched.creatorFeeRecipient : null,
-    pairToken: launched.exists ? launched.pairToken : null,
-    deployer: launched.exists ? launched.deployer : null,
-    exists: launched.exists,
+    creatorFeeRecipient: launched?.creatorFeeRecipient ?? null,
+    pairToken: launched?.pairToken ?? null,
+    deployer: launched?.deployer ?? null,
+    exists: Boolean(launched?.exists),
   };
 }
 
@@ -2700,6 +2700,7 @@ export async function feeClaimPlan(
   const unique = [...new Set(tokenAddresses.map((token) => token.toLowerCase()))] as Address[];
   const eligible: Address[] = [];
   const eligibleLaunches: CachedPonsLaunch[] = [];
+  const observedLaunches = new Map<string, CachedPonsLaunch>();
   const client = rpcClient();
   // Recipient authority is mutable through fee reassignment. Always read it
   // live here; only immutable routing metadata is eligible for caching.
@@ -2708,6 +2709,7 @@ export async function feeClaimPlan(
     const results = await Promise.allSettled(
       batch.map(async (token) => {
         const launch = await resolveActivePonsCurve(token, factory, true);
+        if (launch) observedLaunches.set(token.toLowerCase(), launch);
         if (!launch || launch.creatorFeeRecipient.toLowerCase() !== owner.toLowerCase()) return undefined;
         if (!includeClaimableState || !specificTokenAddress) {
           if (launch.pairToken !== zeroAddress) return undefined;
@@ -2728,43 +2730,61 @@ export async function feeClaimPlan(
     }
   }
   if (!includeClaimableState) return { tokenAddresses: eligible };
-  const specificLaunch=specificTokenAddress?await resolveActivePonsCurve(specificTokenAddress,factory,true):undefined;
-  const escrow = await client.readContract({ address: specificLaunch?.factory || factory, abi: ponsFactoryAbi, functionName: "feeEscrow" });
-  let specificPairToken: Address | undefined;
-  let escrowBalance: bigint;
-  if (specificTokenAddress) {
-    const launch = await resolveActivePonsCurve(specificTokenAddress, factory, true);
-    if (!launch) throw new Error("no completed Pons launch was found for that token");
-    specificPairToken = launch.pairToken;
-    escrowBalance = launch.pairToken === zeroAddress
+  const specificLaunch = specificTokenAddress
+    ? observedLaunches.get(specificTokenAddress.toLowerCase()) ?? await resolveActivePonsCurve(specificTokenAddress, factory, true)
+    : undefined;
+  if (specificTokenAddress && !specificLaunch) throw new Error("no completed Pons launch was found for that token");
+  const routes: CreatorEscrowClaimTarget[] = specificLaunch
+    ? [{ factoryAddress: specificLaunch.factory ?? factory, pairToken: specificLaunch.pairToken,
+      ...(specificLaunch.pairToken !== zeroAddress ? { tokenAddress: specificTokenAddress } : {}) }]
+    : [{ factoryAddress: factory, pairToken: zeroAddress }, { factoryAddress: PONS_V3_FACTORY, pairToken: zeroAddress },
+      ...[...observedLaunches.entries()].filter(([, launch]) => isPonsV3Factory(launch.factory) && launch.pairToken !== zeroAddress)
+        .map(([tokenAddress, launch]) => ({ factoryAddress: launch.factory!, pairToken: launch.pairToken, tokenAddress }))];
+  const escrows = new Map<string, Address>();
+  const seen = new Set<string>();
+  const claimTargets: CreatorEscrowClaimTarget[] = [];
+  const eligibleFactories = new Set<string>();
+  let escrowBalance = 0n, claimableUsd = 0;
+  const blockNumber = eligibleLaunches.length ? await client.getBlockNumber({ cacheTime: 0 }) : undefined;
+  for (const route of routes) {
+    const routeFactory = route.factoryAddress.toLowerCase();
+    let escrow = escrows.get(routeFactory);
+    if (!escrow) {
+      escrow = await client.readContract({ address: route.factoryAddress as Address, abi: ponsFactoryAbi, functionName: "feeEscrow" });
+      if (escrow === zeroAddress) throw new Error("creator fee escrow unavailable");
+      escrows.set(routeFactory, escrow);
+    }
+    // Factories may share an escrow. Never count or claim the same asset twice.
+    const key = `${escrow.toLowerCase()}:${route.pairToken.toLowerCase()}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const pair = route.pairToken as Address;
+    const balance = pair === zeroAddress
       ? await client.readContract({ address: escrow, abi: feeEscrowAbi, functionName: "balanceOf", args: [owner] })
-      : await client.readContract({ address: escrow, abi: feeEscrowAbi, functionName: "balanceOfToken", args: [owner, launch.pairToken] });
-  } else {
-    escrowBalance = await client.readContract({ address: escrow, abi: feeEscrowAbi, functionName: "balanceOf", args: [owner] });
+      : await client.readContract({ address: escrow, abi: feeEscrowAbi, functionName: "balanceOfToken", args: [owner, pair] });
+    if (specificLaunch || pair === zeroAddress) escrowBalance += balance;
+    let claimable = balance;
+    for (const launch of eligibleLaunches.filter(item => (item.factory ?? factory).toLowerCase() === routeFactory && item.pairToken.toLowerCase() === pair.toLowerCase())) {
+      const accumulation = await inspectFeeAccumulation({ client, blockNumber: blockNumber!, factory: route.factoryAddress as Address, escrow: 0n, launch,
+        quoteNative: async amount => amount });
+      claimable += BigInt(accumulation.unsweptCreatorFees);
+    }
+    const decimals = pair === zeroAddress ? 18 : (await tokenMetadata(pair)).decimals;
+    const price = claimable === 0n ? 0 : pair === zeroAddress
+      ? await ethUsdPrice(AbortSignal.timeout(5_000)) : await tokenUnitPriceUsd(pair, AbortSignal.timeout(5_000));
+    const usd = price === undefined ? undefined : Number(formatUnits(claimable, decimals)) * price;
+    if (claimable > 0n && (usd === undefined || !Number.isFinite(usd))) throw new Error("creator fee valuation unavailable; try again shortly");
+    claimableUsd += usd ?? 0;
+    // Preserve the $1 minimum per actual claim, not merely across unrelated escrows.
+    if (manualCreatorFeesEligible(usd)) { claimTargets.push(route); eligibleFactories.add(routeFactory); }
   }
-  // Count the beneficiary's escrow once, plus only their unswept creator share.
-  // Never count a curve's trading reserves or the protocol's fee allocation.
-  const blockNumber = await client.getBlockNumber({ cacheTime: 0 });
-  let claimable = escrowBalance;
-  for (const launch of eligibleLaunches) {
-    const accumulation = await inspectFeeAccumulation({ client, blockNumber, factory, escrow: 0n, launch,
-      quoteNative: async amount => amount }); // Only asset units are used below.
-    claimable += BigInt(accumulation.unsweptCreatorFees);
-  }
-  const pair = specificPairToken ?? zeroAddress;
-  const decimals = pair === zeroAddress ? 18 : (await tokenMetadata(pair)).decimals;
-  const price = claimable === 0n ? 0 : pair === zeroAddress
-    ? await ethUsdPrice(AbortSignal.timeout(5_000))
-    : await tokenUnitPriceUsd(pair, AbortSignal.timeout(5_000));
-  const claimableUsd = price === undefined ? undefined : Number(formatUnits(claimable, decimals)) * price;
-  if (claimable > 0n && (claimableUsd === undefined || !Number.isFinite(claimableUsd)))
-    throw new Error("creator fee valuation unavailable; try again shortly");
   return {
-    tokenAddresses: manualCreatorFeesEligible(claimableUsd) ? eligible : [],
-    hasClaimableFees: manualCreatorFeesEligible(claimableUsd),
+    tokenAddresses: eligible.filter((_, index) => eligibleFactories.has((eligibleLaunches[index].factory ?? factory).toLowerCase())),
+    hasClaimableFees: claimTargets.length > 0,
+    claimTargets,
     claimableUsd,
     escrowBalance: escrowBalance.toString(),
-    ...(specificPairToken ? { pairToken: specificPairToken } : {}),
+    ...(specificLaunch ? { pairToken: specificLaunch.pairToken } : {}),
   };
 }
 

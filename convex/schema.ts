@@ -651,6 +651,8 @@ export default defineSchema({
     claimWorkflowJson: v.optional(v.string()),
     claimWorkflowCursor: v.optional(v.number()),
     claimWorkflowVersion: v.optional(v.number()),
+    claimEscrowPlanJson: v.optional(v.string()),
+    claimEscrowCursor: v.optional(v.number()),
     topFiveWorkflowJson: v.optional(v.string()),
     vaultClaimVersion: v.optional(v.number()),
     vaultClaimPreparedAt: v.optional(v.number()),

@@ -27,6 +27,25 @@ assignment. Every CDP signing, balance and controller path resolves the same
 server-authenticated owner binding. Bot Yard agent identities keep their separate
 legacy HMAC namespace.
 
+### Other wallet functions
+
+The reserve is an ordinary CDP-controlled EVM wallet, not a launch-only account.
+Transfers, burns, swap approvals, Permit2 authorizations, liquidity envelopes,
+fee-rights changes and claims all use the assigned CDP account through the same
+owner binding. Balance displays, linked Telegram access, voting and cross-chain
+funding use the canonical wallet address, not a newly derived legacy address.
+A failed binding lookup or a CDP address mismatch must fail closed, never create
+a replacement. Other on-chain functions still require the wallet's own gas.
+
+Generic creator-fee requests check both factory escrows. New-factory paired
+assets are discovered from launch metadata and checked on-chain. Each distinct
+escrow/asset is counted once and must meet the manual-claim minimum independently.
+The chosen targets and cursor are persisted before execution; confirmed child
+claims are reused on continuation, and pending children must reconcile before
+advancing. Older in-flight claim plans retain their original execution path.
+Holder-distributor/fee-rights reads resolve the token's actual factory and use its
+corresponding distributor factory. Old-token rights and vaults are not migrated.
+
 Key encryption uses AES-256-GCM with wallet-address associated data and a
 domain-separated key derived from the existing signer idempotency secret. Never
 rotate that secret without migrating both existing deterministic wallet identities

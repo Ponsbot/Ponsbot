@@ -43,6 +43,7 @@ import { formatUnits, parseTransaction } from "viem";
 import { ethUsdPrice } from "../lib/wallet-signer/pricing";
 import { claimUsdDisplay } from "../lib/vault-claim-response";
 import { canSkipUnsubmittedSweep, legacyClaimSigningKey, LEGACY_CLAIM_SUPERSEDED, LEGACY_CLAIM_VERSION, resumableLegacyClaim, storedClaimWorkflow } from "../lib/legacy-claim-workflow";
+import { checkedCreatorEscrowTargets, creatorEscrowChildRequestId, storedCreatorEscrowTargets, type CreatorFeeClaimPlan } from "../lib/creator-escrow-claims";
 import { walletCanLaunch } from "../lib/wallet-launch-policy";
 import { reservedLaunchTickerMessage } from "../lib/special-launch-policy";
 import {
@@ -1098,7 +1099,9 @@ export const getWalletRequest = internalQuery({
 });
 
 export const prepareClaimWorkflow = internalMutation({
-  args: { requestId: v.string(), tokenAddresses: v.array(v.string()) },
+  args: { requestId: v.string(), tokenAddresses: v.array(v.string()), claimTargets: v.optional(v.array(v.object({
+    factoryAddress: v.string(), pairToken: v.string(), tokenAddress: v.optional(v.string()),
+  }))) },
   handler: async (ctx, args) => {
     const request = await ctx.db
       .query("walletRequests")
@@ -1119,9 +1122,33 @@ export const prepareClaimWorkflow = internalMutation({
       claimWorkflowJson: JSON.stringify(tokenAddresses),
       claimWorkflowCursor: 0,
       claimWorkflowVersion: LEGACY_CLAIM_VERSION,
+      ...(args.claimTargets === undefined ? {} : {
+        claimEscrowPlanJson: JSON.stringify(checkedCreatorEscrowTargets(args.claimTargets)), claimEscrowCursor: 0,
+      }),
       updatedAt: Date.now(),
     });
     return { tokenAddresses, cursor: 0 };
+  },
+});
+
+export const advanceCreatorEscrowClaim = internalMutation({
+  args: { requestId: v.string(), expectedCursor: v.number() },
+  handler: async (ctx, { requestId, expectedCursor }) => {
+    const request = await ctx.db.query("walletRequests").withIndex("by_request_id", q => q.eq("requestId", requestId)).unique();
+    if (!request || request.kind !== "claim_fees" || request.status !== "simulating" || request.transactionHash
+      || request.diagnosticCode === LEGACY_CLAIM_SUPERSEDED)
+      throw new Error("creator escrow workflow is no longer active");
+    const plan = storedCreatorEscrowTargets(request);
+    if (!plan) throw new Error("creator escrow plan missing");
+    if (plan.cursor !== expectedCursor || plan.cursor >= plan.targets.length) return plan.cursor;
+    const childId = creatorEscrowChildRequestId(requestId, plan.targets[plan.cursor]);
+    const child = await ctx.db.query("walletRequests").withIndex("by_request_id", q => q.eq("requestId", childId)).unique();
+    if (!child || child.walletId !== request.walletId || child.ownerXUserId !== request.ownerXUserId
+      || !(child.status === "confirmed" && child.transactionHash
+        || child.status === "skipped" && child.diagnosticCode === "CREATOR_ESCROW_EMPTY" && !child.transactionHash))
+      throw new Error("creator escrow child is not confirmed");
+    await ctx.db.patch(request._id, { claimEscrowCursor: plan.cursor + 1, updatedAt: Date.now() });
+    return plan.cursor + 1;
   },
 });
 
@@ -1884,6 +1911,7 @@ export const claimMayIncludeOtherLaunches = internalQuery({
     ].some(
       (launch) =>
         launch.publicPublished === true &&
+        (launch.protocolVersion === 3) === (target.protocolVersion === 3) &&
         launch.tokenAddress?.toLowerCase() !==
           args.tokenAddress.toLowerCase() &&
         (
@@ -4052,7 +4080,7 @@ export const executeCommand = internalAction({
       await ctx.runMutation(internal.wallets.updateWalletRequest, { requestId, status: "rejected", safeError: "TELEGRAM_LINK_REVOKED", finalMessage: message });
       return { ok: false, message };
     }
-    let preflightClaimPlan: { tokenAddresses: string[]; hasClaimableFees: boolean } | undefined;
+    let preflightClaimPlan: CreatorFeeClaimPlan | undefined;
     let preflightResolvedClaimToken: string | undefined;
     if (command.kind === "claim_fees" && reserved.request?.vaultClaimVersion === 1 && requestedVaultClaimsEnabled()) {
       try {
@@ -4080,7 +4108,7 @@ export const executeCommand = internalAction({
         const candidates = preflightResolvedClaimToken
           ? [preflightResolvedClaimToken]
           : await ctx.runQuery(internal.wallets.listOwnedLaunchTokens, { xUserId: args.xUserId });
-        preflightClaimPlan = await signerRequest<{ tokenAddresses: string[]; hasClaimableFees: boolean }>(
+        preflightClaimPlan = await signerRequest<CreatorFeeClaimPlan>(
           "/v1/fees/claim-plan",
           {
             chainId: ROBINHOOD_CHAIN_ID,
@@ -4487,15 +4515,17 @@ export const executeCommand = internalAction({
             { requestId },
           );
           let sweepTokens: string[] = [];
+          let claimTargets: CreatorFeeClaimPlan["claimTargets"];
           if (!existingClaimRequest?.claimWorkflowJson) {
             if (preflightClaimPlan) {
               sweepTokens = preflightClaimPlan.tokenAddresses;
+              claimTargets = preflightClaimPlan.claimTargets;
             } else {
               const candidates = await ctx.runQuery(
                 internal.wallets.listOwnedLaunchTokens,
                 { xUserId: args.xUserId },
               );
-              const plan = await signerRequest<{ tokenAddresses: string[]; hasClaimableFees: boolean }>(
+              const plan = await signerRequest<CreatorFeeClaimPlan>(
                 "/v1/fees/claim-plan",
                 {
                   chainId: ROBINHOOD_CHAIN_ID,
@@ -4508,6 +4538,7 @@ export const executeCommand = internalAction({
                 },
               );
               sweepTokens = plan.tokenAddresses;
+              claimTargets = plan.claimTargets;
             }
           }
           const workflow = await ctx.runMutation(
@@ -4515,6 +4546,7 @@ export const executeCommand = internalAction({
             {
               requestId,
               tokenAddresses: sweepTokens as string[],
+              ...(claimTargets === undefined ? {} : { claimTargets }),
             },
           );
           if (currentRequest?.vaultClaimVersion === 1) {
@@ -4590,6 +4622,57 @@ export const executeCommand = internalAction({
               throw new Error(CLAIM_WORKFLOW_CONTINUATION);
             }
           }
+          // New plans persist independent, hash-idempotent children for each
+          // actual escrow/asset. Older in-flight plans keep their original path.
+          const escrowPlan = storedCreatorEscrowTargets(await ctx.runQuery(internal.wallets.getWalletRequest, { requestId }) ?? {});
+          if (escrowPlan) {
+            const target = escrowPlan.targets[escrowPlan.cursor];
+            if (target) {
+              const childId = creatorEscrowChildRequestId(requestId, target);
+              workflowStage = "creator_escrow_claim";
+              try {
+                await executeConfirmedStep(ctx, wallet, args.xUserId, args.sourcePostId, childId, command, {
+                  type: "pons_v2_claim_fees", factoryAddress: target.factoryAddress,
+                  ...(target.tokenAddress ? { token: target.tokenAddress } : {}),
+                });
+              } catch (error) {
+                const child = await ctx.runQuery(internal.wallets.getReconciliationContext, { requestId: childId });
+                if (child?.transaction && ["prepared", "broadcast"].includes(child.transaction.status)) {
+                  await ctx.runMutation(internal.wallets.updateWalletRequest, {
+                    requestId: childId, status: child.transaction.status === "prepared" ? "prepared" : "broadcast",
+                    transactionHash: child.transaction.transactionHash,
+                  });
+                  throw new Error(CLAIM_WORKFLOW_CONTINUATION);
+                }
+                // Only a proven empty/sub-minimum pre-signing check is a no-op.
+                // Never discard an RPC error, a signed envelope or an unknown outcome.
+                if (child?.request.transactionHash || !/no claimable creator fees/i.test(error instanceof Error ? error.message : "")) throw error;
+                await ctx.runMutation(internal.wallets.updateWalletRequest, {
+                  requestId: childId, status: "skipped", diagnosticCode: "CREATOR_ESCROW_EMPTY",
+                });
+              }
+              if (!(await ctx.runMutation(internal.wallets.acquireWalletExecutionLock, {
+                walletId: wallet._id, requestId, leaseToken: executionLeaseToken,
+              }))) throw new Error(CLAIM_WORKFLOW_CONTINUATION);
+              const next = await ctx.runMutation(internal.wallets.advanceCreatorEscrowClaim, { requestId, expectedCursor: escrowPlan.cursor });
+              if (next < escrowPlan.targets.length) throw new Error(CLAIM_WORKFLOW_CONTINUATION);
+            }
+            const completed = await Promise.all(escrowPlan.targets.map(async item => {
+              const child = await ctx.runQuery(internal.wallets.getReconciliationContext, { requestId: creatorEscrowChildRequestId(requestId, item) });
+              return child?.request.status === "confirmed" && child.transaction?.claimedDisplay
+                ? { hash: child.request.transactionHash!, display: child.transaction.claimedDisplay } : undefined;
+            }));
+            const claimed = completed.filter((item): item is { hash: string; display: string } => Boolean(item));
+            if (!claimed.length) throw new Error("no claimable creator fees are available");
+            const lines = await Promise.all(claimed.map(item => transactionMessage(publicCommand, item.hash, undefined, item.display,
+              undefined, claimIncludesOtherLaunches)));
+            const message = await combineVaultClaimMessage(ctx, requestId, command, `${lines.join("\n\n")}${warning}`);
+            const transactionHash = claimed.at(-1)!.hash;
+            await ctx.runMutation(internal.wallets.updateWalletRequest, {
+              requestId, status: "confirmed", transactionHash, finalMessage: message, workflowStage: "creator_escrow_claims_confirmed",
+            });
+            return { ok: true, transactionHash, message };
+          }
         }
         if (command.kind === "upgrade_fees") {
           if (
@@ -4614,8 +4697,9 @@ export const executeCommand = internalAction({
               });
               return { ok: true, transactionHash: automatedFeeProgram.enrollmentTransactionHash, message };
           }
-          const factoryAddress = registry.contracts.pons_v2_factory;
-          const distributorFactoryAddress = registry.contracts.pons_holder_distributor_factory;
+          const upgradeStack = await ctx.runQuery(internal.wallets.tokenLaunchStack, { tokenAddress: commandToken });
+          const factoryAddress = upgradeStack?.factory || registry.contracts.pons_v2_factory;
+          const distributorFactoryAddress = upgradeStack?.distributor || registry.contracts.pons_holder_distributor_factory;
           if (!safeAddress(factoryAddress) || !safeAddress(distributorFactoryAddress || "")) {
             throw new Error("Pons creator-fee contracts are not configured");
           }
