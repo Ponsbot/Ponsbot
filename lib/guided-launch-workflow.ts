@@ -8,7 +8,7 @@ import {
   type WalletCommand,
 } from "../convex/walletCommands";
 import { PUBLISHED_PAIR_SYMBOLS } from "./pair-catalog";
-import { creatorBurnPercentageBps } from "./creator-burn-policy";
+import { NEW_LAUNCH_SELF_BURN_UNAVAILABLE } from "./new-launch-fee-policy";
 
 export type GuidedLaunchPhase =
   | "name"
@@ -154,7 +154,7 @@ export function guidedLaunchPrompt(phase: GuidedLaunchPhase) {
     telegram: "✈️ Would you like to add Telegram? Reply with a t.me/XXXXX link, or say “no.”",
     pair: "🔗 What should this token be paired with? Reply with ETH or a supported pairing asset, or say “no” for ETH.",
     dev_buy: "💰 Would you like a developer buy? This uses the funded launch flow. Reply with an amount such as “$100,” “0.02 ETH,” or an amount of the paired asset, or say “no.”",
-    fees: "💸 Reply “no” to keep creator fees in your Pons Bot wallet. Or choose @user, a wallet address, “holders,” or “buyback and burn 50%.” These custom choices use the funded launch flow.",
+    fees: "💸 Reply “no” to keep creator fees in your Pons Bot wallet. Or choose @user, a wallet address, or “holders.” These Pons fee choices use the funded launch flow.",
     confirm: "Reply “confirm” to launch, or “cancel.”",
   };
   return prompts[phase];
@@ -172,7 +172,7 @@ function explanation(phase: GuidedLaunchPhase) {
     telegram: "The optional Telegram link must use the t.me/XXXXX format. A bare @handle is not accepted.",
     pair: `ETH is the default pairing asset. Supported Pons pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.`,
     dev_buy: "A developer buy purchases tokens for your Pons Bot wallet in the launch transaction. It is optional, uses your wallet funds, and requires the funded launch flow rather than free sponsorship.",
-    fees: "Pons-sponsored launches send creator fees directly to your Pons Bot wallet without the Pons Bot 5% allocation. Funded automated-fee launches keep the 95% recipient and 5% PONSBOT buyback-and-burn setup. Assigning fees to someone else, sharing with holders, or setting creator buyback-and-burn uses the funded launch flow.",
+    fees: "New launches send creator fees directly to your Pons Bot wallet, with no Pons Bot vault or 5% allocation. You can instead assign fees to someone else or share them with holders through Pons using the funded launch flow. Existing automated-fee tokens keep their current setup.",
     confirm: "Confirmation submits the launch using the details shown. Free launches require an eligible new Pons Bot wallet, an image and available Pons sponsorship. Other launches need ETH for the Pons launch fee and gas, plus any developer buy. A launch is an on-chain action and cannot be undone.",
   };
   return explanations[phase];
@@ -398,25 +398,21 @@ export function advanceGuidedLaunch(
     return next({ ...current, draft: { ...draft, ...(devBuy ? { devBuy } : {}) } }, "fees");
   }
   if (state.phase === "fees") {
-    if (SKIP.test(control)) return { kind: "prompt", state: { ...current, phase: "confirm" }, message: summary(current), allowLong: true };
+    if (SKIP.test(control)) {
+      const updated = { ...current, phase: "confirm" as const, draft: { ...draft, selfBurnBps: undefined, feeRecipient: undefined, holderFeeSharing: undefined } };
+      return { kind: "prompt", state: updated, message: summary(updated), allowLong: true };
+    }
     if (/^(?:holders|holder fee sharing|share with holders|assign fees to holders|fees to holders)$/i.test(control)) {
       const updated = { ...current, phase: "confirm" as const, draft: { ...draft, holderFeeSharing: true, feeRecipient: undefined, selfBurnBps: undefined } };
       return { kind: "prompt", state: updated, message: summary(updated), allowLong: true };
     }
     const selfBurn = control.match(/^(?:assign\s+|set\s+)?(?:(\d+(?:\.\d+)?)%\s+(?:of\s+(?:my\s+)?(?:(?:creator[- ]fee\s+)?share|creator\s+fees?|fees?)\s+)?(?:to\s+)?(?:buy\s*back|buyback)\s+and\s+burn|(?:buy\s*back|buyback)\s+and\s+burn\s+(\d+(?:\.\d+)?)%|(?:half|all)\s+(?:of\s+(?:my\s+)?(?:(?:creator[- ]fee\s+)?share|creator\s+fees?|fees?)\s+)?(?:to\s+)?(?:buy\s*back|buyback)\s+and\s+burn|(?:buy\s*back|buyback)\s+and\s+burn\s+(half|all))$/i);
     if (selfBurn) {
-      const word = /\bhalf\b/i.test(selfBurn[3] || control) ? "50" : /\ball\b/i.test(selfBurn[3] || control) ? "100" : selfBurn[1] || selfBurn[2];
-      try {
-        const selfBurnBps = creatorBurnPercentageBps(word);
-        const updated = { ...current, phase: "confirm" as const, draft: { ...draft, selfBurnBps, feeRecipient: undefined, holderFeeSharing: undefined } };
-        return { kind: "prompt", state: updated, message: summary(updated), allowLong: true };
-      } catch {
-        return next(current, "fees", "⚠️ Choose a buyback-and-burn percentage from 0 to 100.");
-      }
+      return next(current, "fees", NEW_LAUNCH_SELF_BURN_UNAVAILABLE);
     }
     const recipient = value.match(/@[a-zA-Z0-9_]{1,15}|0x[a-fA-F0-9]{40}/)?.[0];
     if (!recipient || (!HANDLE.test(recipient) && !ADDRESS.test(recipient))) {
-      return next(current, "fees", "⚠️ Reply with an X handle, wallet address, “holders,” “buyback and burn 50%,” or “no.”");
+      return next(current, "fees", "⚠️ Reply with an X handle, wallet address, “holders,” or “no.”");
     }
     const updated = { ...current, phase: "confirm" as const, draft: { ...draft, feeRecipient: recipient, holderFeeSharing: undefined, selfBurnBps: undefined } };
     return { kind: "prompt", state: updated, message: summary(updated), allowLong: true };
@@ -425,5 +421,6 @@ export function advanceGuidedLaunch(
   if (!CONFIRM.test(control)) return { kind: "prompt", state: current, message: summary(current), allowLong: true };
   const command = launchCommand(current);
   if (!command) return { kind: "prompt", state: current, message: "⚠️ I couldn’t validate those launch details. Reply “cancel” and start the guided launch again." };
+  if (command.selfBurnBps !== undefined) return next(current, "fees", NEW_LAUNCH_SELF_BURN_UNAVAILABLE);
   return { kind: "execute", state: current, command, commandText: commandText(command), imageUrl: draft.imageUrl };
 }

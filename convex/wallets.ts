@@ -2,6 +2,7 @@ import { tokenPattern } from "../lib/token-pattern";
 import { claimNewApiReserve, ownerApiReserve } from "./ponsApiWallets";
 import { apiLaunchCompatible, LEGACY_FREE_LAUNCH_MESSAGE } from "../lib/pons-launch-api-policy";
 import { launchAccountRejection, VERIFIED_LAUNCH_REQUIRED_MESSAGE } from "../lib/launch-account-policy";
+import { newLaunchFeeRejection } from "../lib/new-launch-fee-policy";
 import { signerRequest as automatedFeeSignerRequest } from "./automatedFeeEngine";
 import { PONS_V3_FACTORY, PONS_V3_DISTRIBUTOR_FACTORY,selectPonsLaunchVersion } from "../lib/pons-v3";
 import { v } from "convex/values";
@@ -56,8 +57,7 @@ import { isTokenIndexExcluded } from "../lib/token-index-exclusions";
 import { parseExplorerHoldings } from "../lib/wallet-holdings";
 import { assertBuyTarget, NON_INDEXED_BUY_TARGET_MESSAGE } from "../lib/buy-target-policy";
 import { BURNED_TOKEN_CA_MESSAGE, burnedTokenMessage } from "../lib/burned-token-inquiry";
-import { AUTOMATED_FEE_PAIR_ROUTES } from "../lib/automated-fee-pair-routes";
-import { hasLaunchFeeRoute, requiresLaunchFeeRoute, LAUNCH_PAIR_FEE_ROUTE_MESSAGE } from "../lib/launch-pair-readiness";
+import { LAUNCH_PAIR_FEE_ROUTE_MESSAGE } from "../lib/launch-pair-readiness";
 import { nativeTokenOperationError } from "../lib/native-token-operation";
 import { confirmedAllEthDisplay } from "../lib/native-send-display";
 import { isResumeReply } from "../lib/x-direct-post-policy";
@@ -2211,9 +2211,8 @@ export const recordConfirmedExecution = internalMutation({
         );
       }
       if (args.launch.tokenAddress) {
-        if (!args.launch.launchViaApi) await ctx.scheduler.runAfter(0, internal.automatedFeeEngine.bindAndDeployNewLaunch, {
-          requestId: args.requestId,
-        });
+        // New launches keep direct Pons fee rights. Existing automated-fee
+        // programs continue through their own workers, never this publication.
         const normalizedTokenAddress = args.launch.tokenAddress.toLowerCase();
         const indexed = isTokenIndexExcluded(normalizedTokenAddress) ? null : await ctx.db
           .query("walletTokenIndex")
@@ -3848,9 +3847,8 @@ export const executeCommand = internalAction({
       command = normalizeLaunchLinks(command, args.text);
       command = normalizeLaunchTelegram(command, args.text);
       command = normalizeLaunchFeeOptions(command, args.text);
-      if(command.kind==="launch"&&command.selfBurnBps!==undefined
-        &&(process.env.CREATOR_SELF_BUYBACK_ENABLED!=="true"||process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED!=="true"))
-        return {ok:false,message:"⚠️ Creator self-buyback and burn is not enabled yet. No launch was started."};
+      const feeRejection = newLaunchFeeRejection(command);
+      if (feeRejection) return { ok: false, message: feeRejection };
     } catch (error) {
       return { ok: false, message: safeFailure(error) };
     }
@@ -4375,9 +4373,13 @@ export const executeCommand = internalAction({
         if (command.kind === "claim_fees" && command.token && (!commandToken || !safeAddress(commandToken)))
           throw new Error("specify the token contract address for this fee claim");
         if (command.kind === "claim_fees" && commandToken && safeAddress(commandToken)) resolvedClaimToken = commandToken;
-        const automatedFeeProgram = (command.kind === "reassign_fees" || command.kind === "upgrade_fees") && commandToken && safeAddress(commandToken)
+        const storedFeeProgram = (command.kind === "reassign_fees" || command.kind === "upgrade_fees") && commandToken && safeAddress(commandToken)
           ? await ctx.runQuery(internal.automatedFeeEngine.programByToken, { tokenAddress: commandToken })
           : null;
+        // A historical, exited vault must not intercept native Pons fee
+        // reassignment once its rights have returned to the wallet.
+        const automatedFeeProgram = command.kind === "reassign_fees" && storedFeeProgram?.status === "exited"
+          ? null : storedFeeProgram;
         const tokenInfo =
           commandToken && safeAddress(commandToken)
             ? await signerRequest<{ symbol?: string }>("/v1/wallets/balance", {
@@ -5722,19 +5724,9 @@ export const executeCommand = internalAction({
         if(command.kind==="launch"){
           const version=await ctx.runMutation(internal.wallets.pinLaunchProtocol,{requestId});
           const pairToken = resolveLaunchPair(command.pairToken,registry.pairs);
-          const needsFeeRoute = requiresLaunchFeeRoute({
-            automatedFees: !isApiBudgetFallback && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true",
-            enrollment: process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true",
-            holderFeeSharing: command.holderFeeSharing,
-          });
-          // This must precede fundPairAsset: a valid Pons pair without an
-          // installed conversion route must never cause a buy then fail launch.
-          if(needsFeeRoute && !hasLaunchFeeRoute(pairToken,{protocolVersion:version,bridgeExecutor:process.env.PONS_V3_AUTOMATED_FEE_BRIDGED_BUYBACK_EXECUTOR_ADDRESS}))throw new Error(LAUNCH_PAIR_FEE_ROUTE_MESSAGE);
           if(version===3){
             await signerRequest("/v1/transactions/launch-v3-preflight",{ownerAddress:wallet.address,
-              pairToken,launchConfigId:process.env.PONS_LAUNCH_CONFIG_ID||"0",requireFeeRoute:needsFeeRoute});
-            if(!isApiBudgetFallback && !command.holderFeeSharing && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase()==="true"
-              && process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase()==="true")await verifyCreatorFeeLaunchSetup(3);
+              pairToken,launchConfigId:process.env.PONS_LAUNCH_CONFIG_ID||"0",requireFeeRoute:false});
           }
         }
         if (command.kind === "buy" && commandToken) {
@@ -5849,8 +5841,6 @@ export const executeCommand = internalAction({
           if(version===3)operation={...operation,protocolVersion:3,
             factoryAddress:"0x134216dE473810945cD63d6c874e7a5c42E64ced",
             launchAndBuyRouter:"0x134216dE473810945cD63d6c874e7a5c42E64ced"};
-          let automatedVault: { vaultAddress: string; deploymentSalt: string; controllerAddress: string;
-            creatorLayerAddress: string; creatorLayerSalt: string; executionBps: number } | undefined;
           workflowStage = "launch_address_preparation";
           await ctx.runMutation(internal.wallets.updateWalletRequest, {
             requestId,
@@ -5858,32 +5848,8 @@ export const executeCommand = internalAction({
             workflowStage,
             clearErrorState: true,
           });
-          const enrollmentPairToken = String(operation.pairToken || "0x0000000000000000000000000000000000000000");
-          const automatedPairSupported = /^0x0{40}$/i.test(enrollmentPairToken)
-            || AUTOMATED_FEE_PAIR_ROUTES.some((route) => route.pairAsset.toLowerCase() === enrollmentPairToken.toLowerCase());
-          const automatedLaunchRequired = !isApiBudgetFallback && process.env.AUTOMATED_BUYBACK_BURN_ENABLED?.trim().toLowerCase() === "true"
-            && process.env.AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED?.trim().toLowerCase() === "true"
-            && !(executionCommand as Extract<WalletCommand, { kind: "launch" }>).holderFeeSharing;
-          // With production enrollment enabled, every wallet-distribution
-          // launch must be prebound to the automated vault. A catalog omission
-          // must fail before launch instead of silently creating a legacy token.
-          if (automatedLaunchRequired && !automatedPairSupported)
-            throw new Error("CREATOR_FEE_LAUNCH_PREFLIGHT_FAILED: paired route is not configured");
-          if (automatedLaunchRequired) {
-            if(version!==3)await verifyCreatorFeeLaunchSetup(version);
-          }
-          if (automatedLaunchRequired) {
-            const controllerAddress = String(operation.creatorFeeRecipient || wallet.address);
-            const ponsFactoryAddress = String(operation.factoryAddress);
-            if (!safeAddress(controllerAddress) || !safeAddress(ponsFactoryAddress)) {
-              throw new Error("automated fee launch enrollment inputs are invalid");
-            }
-            const prediction = await ctx.runAction(internal.automatedFeeEngine.predictNewLaunchVault, {
-              requestId, ponsFactoryAddress, ownerAddress: controllerAddress, selfBurnBps: command.selfBurnBps ?? 0,
-            });
-            automatedVault = { ...prediction, controllerAddress };
-            operation = { ...operation, creatorFeeRecipient: prediction.vaultAddress };
-          }
+          // buildOperation selects the creator wallet (or an explicit Pons fee
+          // recipient). Never replace it with a Pons Bot vault or burn layer.
           operation = await prepareAndPersistLaunch(
             ctx,
             wallet,
@@ -5891,22 +5857,6 @@ export const executeCommand = internalAction({
             requestId,
             operation,
           );
-          if (automatedVault) {
-            const predictedTokenAddress = String(operation.predictedTokenAddress || "");
-            const pairTokenAddress = String(operation.pairToken || "0x0000000000000000000000000000000000000000");
-            if (!safeAddress(predictedTokenAddress) || !safeAddress(pairTokenAddress)) {
-              throw new Error("automated fee launch enrollment inputs are invalid");
-            }
-            await ctx.runMutation(internal.automatedFeeEngine.reservePrelaunchEnrollment, {
-              requestId, predictedTokenAddress, predictedVaultAddress: automatedVault.vaultAddress,
-              controllerAddress: automatedVault.controllerAddress, beneficiaryAddress: automatedVault.controllerAddress,
-              pairTokenAddress, distributionMode: "wallet", deploymentSalt: automatedVault.deploymentSalt,
-              predictedCreatorLayerAddress: automatedVault.creatorLayerAddress,
-              creatorBurnOwnerAddress: automatedVault.controllerAddress,
-              creatorBurnBps: automatedVault.executionBps,
-              creatorBurnLayerSalt: automatedVault.creatorLayerSalt,
-            });
-          }
           if (!isApiBudgetFallback) await applyAutomaticFreeLaunchSponsorship(
             ctx,
             wallet,

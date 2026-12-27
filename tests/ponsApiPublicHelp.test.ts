@@ -18,14 +18,14 @@ describe("public Pons sponsored launch guidance", () => {
   it("distinguishes direct fees from existing automated allocations", () => {
     const message = walletHelpMessage("fees");
     expect(message).toContain("directly to your Pons Bot wallet");
-    expect(message).toContain("without the Pons Bot 5%");
+    expect(message).toContain("without a Pons Bot vault or 5%");
     expect(message).toContain("claim creator fees for $TICKER");
     expect(message).toContain("Existing automated-fee tokens keep their current setup");
   });
   it("explains image eligibility without silently changing the user's launch", () => {
     expect(guidedLaunchPrompt("artwork")).toContain("cannot proceed without an image");
     expect(guidedLaunchPrompt("dev_buy")).toContain("funded launch flow");
-    expect(guidedLaunchPrompt("fees")).toContain("custom choices use the funded launch flow");
+    expect(guidedLaunchPrompt("fees")).toContain("Pons fee choices use the funded launch flow");
     const result = advanceGuidedLaunch(createGuidedLaunchState(true), "what does this mean?");
     expect(result.kind).toBe("prompt");
     if (result.kind === "prompt") expect(result.message).toContain("32 characters");
@@ -34,7 +34,7 @@ describe("public Pons sponsored launch guidance", () => {
     const page = readFileSync(new URL("../app/how-it-works/launches/page.tsx", import.meta.url), "utf8");
     expect(page).toContain("Free launch eligibility");
     expect(page).toContain("Existing wallets keep their current address");
-    expect(page).toContain("without the Pons Bot 5% allocation");
+    expect(page).toContain("without a Pons Bot vault or 5% allocation");
     expect(page).not.toMatch(/DPAPI|reserve pool|inventory|encryptedApiKey|API key|127|200 wallets/);
   });
   it("keeps general guided launch help consistent", () => {

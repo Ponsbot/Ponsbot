@@ -62,7 +62,7 @@ beforeEach(()=>{m.balance.mockReset().mockResolvedValue(10n**17n);});
 afterEach(()=>{vi.useRealTimers();vi.unstubAllEnvs();vi.unstubAllGlobals();});
 
 describe("budget fallback lifecycle",()=>{
- it("executes the real funded path without adding a vault or changing creator fees",async()=>{
+ it.each(["budget_fallback","ordinary"])("executes the %s funded path without adding a vault or changing creator fees",async(mode)=>{
   vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","true");vi.stubEnv("WALLET_SIGNER_URL","https://signer.example");vi.stubEnv("WALLET_SIGNER_TOKEN","synthetic-token");
   vi.stubEnv("AUTOMATED_BUYBACK_BURN_ENABLED","true");vi.stubEnv("AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED","true");
   const token=`0x${"2".repeat(40)}`,zero=`0x${"0".repeat(40)}`,calls:Array<{path:string;body:Record<string,unknown>}>=[];
@@ -73,8 +73,8 @@ describe("budget fallback lifecycle",()=>{
     if(path==="/v1/transactions/execute")return new Response(JSON.stringify({status:"confirmed",transactionHash:hash,tokenAddress:token,poolAddress:zero,positionId:"123",poolId:`0x${"b".repeat(64)}`,blockNumber:"123",valueWei:"500000000000000"}));
     throw Error("Unexpected signer call "+path);
   }));
-  const request:Row={_id:"request",requestId,sourcePostId:"post",ownerXUserId:owner,walletId:"wallet",kind:"launch",status:"simulating",source:"x",normalizedJson:JSON.stringify(command),launchApiBudgetFallbackAt:1,launchProtocolVersion:3};
-  const wallet={_id:"wallet",ownerXUserId:owner,address,signerWalletRef:address,ponsApiReserveId:"reserve",status:"active",chainId:4663};
+  const request:Row={_id:"request",requestId,sourcePostId:"post",ownerXUserId:owner,walletId:"wallet",kind:"launch",status:"simulating",source:"x",normalizedJson:JSON.stringify(command),...(mode==="budget_fallback"?{launchApiBudgetFallbackAt:1}:{}),launchProtocolVersion:3};
+  const wallet={_id:"wallet",ownerXUserId:owner,address,signerWalletRef:address,...(mode==="budget_fallback"?{ponsApiReserveId:"reserve"}:{}),status:"active",chainId:4663};
   const mutations:string[]=[],actions:string[]=[],records:Array<Record<string,unknown>>=[];
   const ctx={
     runQuery:async(ref:never)=>{
@@ -86,9 +86,11 @@ describe("budget fallback lifecycle",()=>{
     },
     runMutation:async(ref:never,args:Record<string,unknown>)=>{
       const name=getFunctionName(ref);mutations.push(name);
-      if(name==="wallets:reserveWalletRequest")return {inserted:true,retried:true,request};
+      if(name==="wallets:reserveWalletRequest")return {inserted:true,retried:mode==="budget_fallback",request};
       if(name==="wallets:acquireWalletExecutionLock")return true;
       if(name==="wallets:pinLaunchProtocol")return 3;
+      if(name==="wallets:consumeWalletLimit")return {allowed:true};
+      if(name==="freeLaunches:eligibility")return {eligible:false};
       if(name==="wallets:updateWalletRequest"){Object.assign(request,args);return;}
       if(name==="wallets:persistLaunchPrediction"){Object.assign(request,args);return;}
       if(name==="wallets:recordConfirmedExecution"){records.push(args);return;}
@@ -105,7 +107,8 @@ describe("budget fallback lifecycle",()=>{
   expect(calls.find(c=>c.path==="/v1/transactions/launch-v3-preflight")!.body.requireFeeRoute).toBe(false);
   expect(actions).not.toContain("ponsApiLaunches:advance");
   expect(actions.some(n=>n.startsWith("automatedFeeEngine:"))).toBe(false);
-  expect(mutations.some(n=>n.includes("reservePrelaunchEnrollment")||n.includes("consumeWalletLimit"))).toBe(false);
+  expect(mutations.some(n=>n.includes("reservePrelaunchEnrollment"))).toBe(false);
+  expect(mutations.includes("wallets:consumeWalletLimit")).toBe(mode!=="budget_fallback");
   expect(records[0]).toMatchObject({requestId,launch:{creatorFeeRecipient:address,protocolVersion:3}});
  });
  it("retains the normal budget message for an empty/unavailable wallet, without executing",async()=>{
