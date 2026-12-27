@@ -1,10 +1,7 @@
-import { createPublicClient, encodeAbiParameters, formatUnits, keccak256, parseAbi, zeroAddress, type Address } from "viem";
-import { ethUsdPrice } from "@/lib/wallet-signer/pricing";
-import { rememberSharedPrice, sharedPrice } from "./shared-price-cache";
-import { CANONICAL_USDG, usdgReferencePrice } from "./usdg-reference-price";
+import { createPublicClient, encodeAbiParameters, formatUnits, keccak256, parseAbi, type Address } from "viem";
+import { quoteDetails as pairedAssetQuoteDetails } from "./paired-asset-price";
 import type { PublicLaunch } from "@/lib/site-data";
 import { reliableHttp } from "@/lib/rpc-http";
-import { indexedNativeV4Pools } from "@/lib/indexed-v4-routes";
 import { DEFAULT_PONS_V2_FACTORY, DEFAULT_PONS_V4_STATE_VIEW } from "@/lib/pons-runtime-defaults";
 import { PONS_V3_FACTORY, ponsV3FactoryAbi, isPonsV3Factory } from "./pons-v3";
 
@@ -113,57 +110,5 @@ function remember(key: string, value?: number) {
 }
 
 export async function quoteDetails(rpc: ReturnType<typeof createPublicClient>, pairToken: Address, signal?: AbortSignal, configuredStateView?: Address, blockNumber?: bigint) {
-  if (pairToken === zeroAddress) return { decimals: 18, usd: await ethUsdPrice(signal) };
-  if (pairToken.toLowerCase() === CANONICAL_USDG) {
-    return { decimals: 6, usd: await usdgReferencePrice(rpc, await ethUsdPrice(signal), blockNumber) };
-  }
-  const [decimals, symbol] = await Promise.all([
-    rpc.readContract({ address: pairToken, abi: erc20Abi, functionName: "decimals" }),
-    rpc.readContract({ address: pairToken, abi: erc20Abi, functionName: "symbol" }),
-  ]);
-  const cachedUsd = await sharedPrice(`pair-usd:${symbol.toUpperCase()}`);
-  if (cachedUsd && Number.isFinite(cachedUsd) && cachedUsd > 0) return { decimals, usd: cachedUsd };
-  const indexedPools = indexedNativeV4Pools(pairToken);
-  if (indexedPools.length) {
-    const stateView = configuredStateView ?? (process.env.PONS_V4_STATE_VIEW_ADDRESS || DEFAULT_STATE_VIEW) as Address;
-    const candidates = await Promise.all(indexedPools.map(async (pool) => {
-      const poolId = keccak256(encodeAbiParameters(
-        [{ type: "address" }, { type: "address" }, { type: "uint24" }, { type: "int24" }, { type: "address" }],
-        [pool.currency0, pool.currency1, pool.fee, pool.tickSpacing, pool.hooks],
-      ));
-      try {
-        const [liquidity, slot0] = await Promise.all([
-          rpc.readContract({ address: stateView, abi: stateViewAbi, functionName: "getLiquidity", args: [poolId] }),
-          rpc.readContract({ address: stateView, abi: stateViewAbi, functionName: "getSlot0", args: [poolId] }),
-        ]);
-        return { liquidity, sqrtPriceX96: slot0[0] };
-      } catch {
-        return undefined;
-      }
-    }));
-    const active = candidates.filter((candidate): candidate is { liquidity: bigint; sqrtPriceX96: bigint } => Boolean(candidate?.liquidity))
-      .reduce<{ liquidity: bigint; sqrtPriceX96: bigint } | undefined>((best, candidate) =>
-        !best || candidate.liquidity > best.liquidity ? candidate : best, undefined);
-    if (!active) throw new Error("indexed V4 paired asset has no active liquidity");
-    const rawPairPerEth = (Number(active.sqrtPriceX96) / 2 ** 96) ** 2;
-    const pairPerEth = rawPairPerEth * 10 ** (18 - decimals);
-    const usd = (await ethUsdPrice(signal)) / pairPerEth;
-    if (!Number.isFinite(usd) || usd <= 0) throw new Error("indexed V4 paired asset price is invalid");
-    await rememberSharedPrice(`pair-usd:${symbol.toUpperCase()}`, usd, Date.now(), CACHE_MS);
-    return { decimals, usd };
-  }
-  const [assetResponse, priceResponse] = await Promise.all([
-    fetch("https://api.robinhood.com/rhj/assets", { next: { revalidate: 300 }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000) }),
-    fetch(`https://api.robinhood.com/rhj/prices/${encodeURIComponent(symbol)}`, { next: { revalidate: 15 }, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000) }),
-  ]);
-  if (!assetResponse.ok || !priceResponse.ok) throw new Error("paired asset price is unavailable");
-  const assets = await assetResponse.json() as { assets?: Array<{ tokenSymbol: string; currentMultiplier: string; deployments?: Array<{ contractAddress: string; chainId: number }> }> };
-  const prices = await priceResponse.json() as { quotes?: Array<{ bid: string; ask: string; generatedAt: string }> };
-  const asset = assets.assets?.find((item) => item.tokenSymbol === symbol && item.deployments?.some((deployment) => deployment.chainId === 4663 && deployment.contractAddress.toLowerCase() === pairToken.toLowerCase()));
-  const quote = prices.quotes?.[0];
-  if (!asset || !quote || Date.now() - Date.parse(quote.generatedAt) > 5 * 60_000) throw new Error("paired asset price is stale or unverified");
-  const usd = ((Number(quote.bid) + Number(quote.ask)) / 2) * Number(asset.currentMultiplier);
-  if (!Number.isFinite(usd) || usd <= 0) throw new Error("paired asset price is invalid");
-  await rememberSharedPrice(`pair-usd:${symbol.toUpperCase()}`, usd, Date.parse(quote.generatedAt), 15_000);
-  return { decimals, usd };
+  return pairedAssetQuoteDetails(rpc, pairToken, signal, configuredStateView, blockNumber);
 }

@@ -1,4 +1,4 @@
-import { createPublicClient, decodeEventLog, erc20Abi, fallback, http, formatUnits, keccak256, parseAbiItem, stringToHex, zeroAddress, type Address, type Hex } from "viem";
+import { createPublicClient, erc20Abi, fallback, http, formatUnits, parseAbiItem, zeroAddress, type Address, type Hex } from "viem";
 import { reliableHttp, resilientRobinhoodHttp } from "./rpc-http";
 import { geckoSharedFetch } from "./gecko-shared";
 import { DELTA_LIQUIDITY, type LiquidityCandidate, type LiquidityDraft, type LiquidityFields } from "./liquidity-workflow";
@@ -8,6 +8,7 @@ import { compareLiquidityCandidates, liquidityHourlyActivity, liquidityMetric, l
 import { ethUsdPrice } from "./wallet-signer/pricing";
 import { ConvexHttpClient } from "convex/browser";
 import { api } from "../convex/_generated/api";
+import { readPonsLiquidityReference, liquidityPricesAgree } from "./liquidity-pons-reference";
 // Interactive discovery attempts the shared Gecko slot once. If it is busy or
 // the upstream request fails, a recent cached snapshot is used immediately;
 // the remaining budget is reserved for authenticating candidates on chain.
@@ -41,7 +42,7 @@ export async function liquidityConcurrent<T, R>(values: T[], callback: (value: T
     while (cursor < values.length) { const index = cursor++; output[index] = await callback(values[index]); }
   })); return output;
 }
-type GeckoPool = { attributes: { address: string; reserve_in_usd?: string; base_token_price_usd?: string; quote_token_price_usd?: string; volume_usd?: { h1?: string; h6?: string; h24?: string }; transactions?: { h1?: { buys?: number; sells?: number } } }; relationships?: { base_token?: { data?: { id?: string } }; quote_token?: { data?: { id?: string } } } };
+type GeckoPool = { attributes: { address: string; name?: string; reserve_in_usd?: string; base_token_price_usd?: string; quote_token_price_usd?: string; volume_usd?: { h1?: string; h6?: string; h24?: string }; transactions?: { h1?: { buys?: number; sells?: number } } }; relationships?: { base_token?: { data?: { id?: string } }; quote_token?: { data?: { id?: string } } } };
 
 /** Preserve the busiest options first, plus a large and a deep alternative. */
 export function selectLiquidityCandidates(candidates: LiquidityCandidate[]) {
@@ -55,6 +56,21 @@ export function selectLiquidityCandidates(candidates: LiquidityCandidate[]) {
 }
 type Descriptor = { version: 3 | 4; pair: "ETH" | "USDG"; fee: number; spacing: number };
 const descriptorKey = (d: Descriptor) => `${d.version}:${d.pair}:${d.fee}:${d.spacing}`;
+/** Untrusted provider text is only a hint. An exact full PoolId match proves
+ * the complete hookless key before live canonical pool-state verification.
+ * No historic scan or explorer is needed for these common spacings.
+ */
+export function liquidityDescriptorHint(token: Address, id: string, name?: string): Descriptor | null {
+  const match = /(?:^|\s)(\d{1,2}(?:\.\d{1,4})?)%\s*$/.exec(name ?? "");
+  if (!match || !/^0x[a-f0-9]{64}$/.test(id)) return null;
+  const fee = Math.round(Number(match[1]) * 10000);
+  if (fee < 1 || fee > 100000) return null;
+  for (const pair of ["ETH", "USDG"] as const) for (const spacing of [...new Set([fee / 100, 1, 2, 4, 5, 10, 20, 25, 50, 60, 70, 75, 90, 100, 120, 150, 180, 200, 250, 500, 1000])]) {
+    if (!Number.isInteger(spacing) || spacing <= 0 || spacing > 32767) continue;
+    if (liquidityPoolId(liquidityPoolKey(token, pair, 4, fee, spacing)) === id) return { version: 4, pair, fee, spacing };
+  }
+  return null;
+}
 type DiscoveryContext = { diagnostics: Set<string>; configuredLookups: number };
 const descriptorCache = new Map<string, { at: number; value: Descriptor }>();
 const initializeEvent = parseAbiItem("event Initialize(bytes32 indexed id,address indexed currency0,address indexed currency1,uint24 fee,int24 tickSpacing,address hooks,uint160 sqrtPriceX96,int24 tick)");
@@ -141,9 +157,11 @@ async function discoverOnChainDescriptors(token: Address, c: Pick<ReturnType<typ
   return result;
 }
 /** Explorers suggest keys; the pool hash/factory and live state verify them. */
-async function discoveredDescriptor(token: Address, id: string, c: Pick<ReturnType<typeof liquidityRpc>, "readContract">, block: bigint, context: DiscoveryContext): Promise<Descriptor | null> {
+async function discoveredDescriptor(token: Address, id: string, c: Pick<ReturnType<typeof liquidityRpc>, "readContract">, block: bigint, context: DiscoveryContext, name?: string): Promise<Descriptor | null> {
   const cacheKey = `${token}:${id}`, cached = descriptorCache.get(cacheKey);
   if (cached && Date.now() - cached.at < 3600_000) return cached.value;
+  const hinted = liquidityDescriptorHint(token, id, name);
+  if (hinted) { descriptorCache.set(cacheKey, { at: Date.now(), value: hinted }); return hinted; }
   try {
     let currency0: string, currency1: string, fee: number, spacing: number, version: 3 | 4;
     if (/^0x[a-f0-9]{40}$/.test(id)) {
@@ -154,7 +172,6 @@ async function discoveredDescriptor(token: Address, id: string, c: Pick<ReturnTy
       const canonical = await c.readContract({ address: DELTA_LIQUIDITY.v3Factory, abi: liquidityReadAbi, functionName: "getPool", args: [currency0 as Address, currency1 as Address, fee], blockNumber: block });
       if (canonical.toLowerCase() !== id) { context.diagnostics.add("POOLS_UNSUPPORTED"); return null; }
     } else if (/^0x[a-f0-9]{64}$/.test(id)) {
-      const params = new URLSearchParams({ module: "logs", action: "getLogs", fromBlock: "0", toBlock: "latest", address: DELTA_LIQUIDITY.v4Manager, topic0: keccak256(stringToHex("Initialize(bytes32,address,address,uint24,int24,address,uint160,int24)")), topic1: id, topic0_1_opr: "and" });
       // One precisely indexed initialization lookup; no per-block scanning.
       // This also works while Blockscout is serving challenge/error pages.
       let a;
@@ -175,12 +192,7 @@ async function discoveredDescriptor(token: Address, id: string, c: Pick<ReturnTy
         } catch { context.diagnostics.add("CONFIGURED_DESCRIPTOR_RPC_FAILED"); }
       }
       if (!a) {
-        const response = await fetch(`https://robinhoodchain.blockscout.com/api?${params}`, { signal: AbortSignal.timeout(6000) });
-        if (!response.ok) { context.diagnostics.add("DESCRIPTOR_LOOKUP_FAILED"); return null; }
-        const json = await response.json() as { result?: Array<{ address: string; data: Hex; topics: [Hex, ...Hex[]] }> };
-        const log = Array.isArray(json.result) ? json.result.find(l => l.address.toLowerCase() === DELTA_LIQUIDITY.v4Manager) : undefined;
-        if (!log) { context.diagnostics.add("DESCRIPTOR_LOOKUP_FAILED"); return null; }
-        a = decodeEventLog({ abi: [initializeEvent], data: log.data, topics: log.topics }).args;
+        context.diagnostics.add("DESCRIPTOR_LOOKUP_FAILED"); return null;
       }
       if (a.id !== id || a.hooks !== zeroAddress || liquidityPoolId(a) !== id) { context.diagnostics.add("POOLS_UNSUPPORTED"); return null; }
       currency0 = a.currency0; currency1 = a.currency1; fee = a.fee; spacing = a.tickSpacing; version = 4;
@@ -234,6 +246,11 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
   if (options.fields?.unit === "eth") budgetUsd = prices.ETH ? Number(options.fields.amount) * prices.ETH : undefined;
   const supply = options.fields?.lowerMarketCapUsd !== undefined || options.fields?.upperMarketCapUsd !== undefined
     ? await c.readContract({ address: token, abi: erc20Abi, functionName: "totalSupply", blockNumber: block }).then(n => Number(formatUnits(n, tokenDecimals))).catch(() => 0) : 0;
+  let referenceRejected = false;
+  const canonicalReference = await readPonsLiquidityReference(c, token, block, prices).catch(() => {
+    referenceRejected = true; diagnostics.add("PONS_REFERENCE_UNAVAILABLE"); return null;
+  });
+  if (canonicalReference?.source === "pons_v3" && !canonicalReference.nativePoolPaysLpFees) diagnostics.add("PONS_NATIVE_POOL_NO_LP_FEES");
   const market: GeckoPool[] = [];
   let marketAt: number | null = null;
   try {
@@ -275,6 +292,7 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
   const verifiedDescriptors = new Map<string, Descriptor>();
   const readCandidate = async (descriptor: Descriptor): Promise<LiquidityCandidate | null> => {
     try {
+      if (referenceRejected) return null;
       const key = liquidityPoolKey(token, descriptor.pair, descriptor.version, descriptor.fee, descriptor.spacing);
       let id: string, active: bigint, lpFee: number, traderFee: number, sqrt: bigint;
       if (descriptor.version === 3) {
@@ -314,6 +332,11 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
       const quoteUsd = referencePrice && referencePrice > 0 ? referencePrice : otherPrice;
       const spotPrice = (tokenIs0 ? ratio : 1 / ratio) * quoteUsd;
       const price = Number.isFinite(spotPrice) && spotPrice > 0 ? spotPrice : providerPrice;
+      if (canonicalReference && !liquidityPricesAgree(price, canonicalReference.tokenPriceUsd)) {
+        diagnostics.add("POOL_REFERENCE_PRICE_MISMATCH");
+        if (descriptorKey(descriptor) === selectedDescriptorKey) diagnostics.add("SELECTED_POOL_REFERENCE_PRICE_MISMATCH");
+        return null;
+      }
       const tick = liquidityTickAtSqrt(sqrt);
       const [a, b] = liquidityAmounts(active, Math.max(-887272, tick - 100), Math.min(887272, tick + 100), sqrt, false);
       const value = (a: bigint, b: bigint) => Number(formatUnits(a, tokenIs0 ? tokenDecimals : quoteDecimals)) * (tokenIs0 ? price : quoteUsd) + Number(formatUnits(b, tokenIs0 ? quoteDecimals : tokenDecimals)) * (tokenIs0 ? quoteUsd : price);
@@ -377,7 +400,7 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
     if (candidate) candidates.set(candidate.id, candidate);
   };
   const allRows = [...new Map(market.map(row => [row.attributes.address.toLowerCase(), row])).values()];
-  const rows = allRows.filter(row => summaryPairCompatible(row, token));
+  const rows = allRows.filter(row => summaryPairCompatible(row, token) && row.attributes.address.toLowerCase() !== canonicalReference?.poolId);
   if (rows.length < allRows.length) diagnostics.add("POOLS_UNSUPPORTED");
   // Verify the selected pool before optional exploration can use the time budget.
   // It does not count as a busy option merely because the user selected it.
@@ -404,7 +427,7 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
       await liquidityConcurrent(batch, async row => {
         if (Date.now() - startedAt > LIQUIDITY_ANALYSIS_TIME_BUDGET_MS) { diagnostics.add("ANALYSIS_TIME_BUDGET"); return; }
         descriptorChecks++;
-        const descriptor = await discoveredDescriptor(token, row.attributes.address.toLowerCase(), c, block, discoveryContext);
+        const descriptor = await discoveredDescriptor(token, row.attributes.address.toLowerCase(), c, block, discoveryContext, row.attributes.name);
         if (descriptor) await inspect(descriptor);
       }, 4);
       if (sufficient(tier)) break;
@@ -449,7 +472,7 @@ export async function discoverLiquidityPools(token: Address, budgetUsd?: number,
     const quote = row.relationships?.quote_token?.data?.id?.toLowerCase().endsWith(token);
     return Number(base ? row.attributes.base_token_price_usd : quote ? row.attributes.quote_token_price_usd : undefined);
   }).find(price => Number.isFinite(price) && price > 0);
-  const currentMarketCapUsd = supply > 0 && (candidatePrice || providerPrice) ? supply * (candidatePrice || providerPrice!) : undefined;
+  const currentMarketCapUsd = canonicalReference?.marketCapUsd ?? (supply > 0 && (candidatePrice || providerPrice) ? supply * (candidatePrice || providerPrice!) : undefined);
   return { symbol, candidates: shortlist, ...(selected ? { selected } : {}), ...(currentMarketCapUsd && Number.isFinite(currentMarketCapUsd) ? { currentMarketCapUsd } : {}), analysis: {
     checkedAt: Date.now(), stage, summaries: allRows.length, checkedPools: checked.size, descriptorLookups: descriptorChecks,
     verifiedPools: all.length, diagnostics: [...diagnostics].sort((a, b) => Number(b.startsWith("SELECTED_POOL_")) - Number(a.startsWith("SELECTED_POOL_"))).slice(0, 12),

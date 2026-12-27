@@ -2,6 +2,7 @@ import { botCharacterPrompt, botThoughtSchema } from "./bot-yard";
 import { agentDecisionSchema } from "./policy";
 import { agentMarketContextSchema, type AgentMarketContext } from "./eliza-bridge";
 import { botWritingVariety } from "./writing-variety";
+import { botTradingInventory } from "./trading-inventory";
 
 type Message = { role: "system" | "user"; content: string };
 export type AgentModelCall = (messages: Message[], maxTokens: number, options: {
@@ -11,7 +12,11 @@ export type AgentModelCall = (messages: Message[], maxTokens: number, options: {
 
 /** The provider sees context, never wallet credentials, arbitrary tools or transaction data. */
 export async function runAgentModel(kind: "thought" | "trade", raw: AgentMarketContext, signal: AbortSignal, call: AgentModelCall) {
-  const context = agentMarketContextSchema.parse(raw);
+  let context = agentMarketContextSchema.parse(raw);
+  if (kind === "trade") {
+    const inventory = botTradingInventory(context.holdings, context.tokens);
+    context = { ...context, tokens: inventory.markets, holdings: inventory.holdings, positionCount: Math.max(context.positionCount ?? 0, inventory.positionCount) };
+  }
   const schema = kind === "thought" ? { type: "object", properties: { thought: { type: "string", maxLength: 600 } }, required: ["thought"], additionalProperties: false }
     : { type: "object", properties: {
       action: { type: "string", enum: ["hold", "buy", "sell"] }, reason: { type: "string", maxLength: 500 },
@@ -21,6 +26,7 @@ export async function runAgentModel(kind: "thought" | "trade", raw: AgentMarketC
     : botCharacterPrompt(context.character?.name ?? "Trading bot", context.character?.description ?? context.strategy);
   if (context.holdingsAvailable === false && kind === "trade") throw new Error("LIVE_HOLDINGS_INCOMPLETE");
   const result = await call([
+    ...(kind === "trade" ? [{ role: "system" as const, content: `Occupied position slots: ${context.positionCount}. Maximum permitted positions: ${context.policy.maxPositions}. The maximum is a limit, not the number held. Only identified, permitted, priced holdings worth at least $0.01 occupy slots. Unidentified, unpriced and dust balances are excluded from trading holdings; do not count them, candidate tokens, or historical holdings as occupied slots. Tokens listed as candidates but absent from holdings are not sellable positions.` }] : []),
     ...(kind === "trade" ? [{ role: "system" as const, content: `Cash management: every buy must leave the reserve plus TWO maximum trade gas allowances before spending its purchase amount. When cash is approaching that floor, prioritize a sensible partial sale of an eligible priced holding to replenish ETH instead of another purchase or endlessly waiting. Do not sell an untradeable asset or force an unsafe sale. Protected buy floor in wei: ${BigInt(context.policy.reserveWei) + 2n * BigInt(context.policy.maxGasPerTradeWei)}. Never claim a sale happened until confirmed.` }] : []),
     { role: "system", content: botWritingVariety(kind,context.agentId,context.cycleId) },
     { role: "system", content: "Yard area, position and nearby landmarks come from your saved location at the observation timestamp. Use them naturally in personality-led thoughts when relevant, without reciting coordinates or forcing a location reference every time. Position is approximate: x increases east, y increases south, within this area. Only describe yourself as near a landmark listed in nearby; an empty nearby list means no landmark is close. The places list names all landmarks in the area, not places you visited. If position is missing, do not claim an exact location or proximity. Being beside a landmark is observed; touching it, using it, conversations and visits are imagined, not verified actions. Other bots in the area are not necessarily standing next to you." },

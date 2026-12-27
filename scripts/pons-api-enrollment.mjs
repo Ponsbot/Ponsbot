@@ -9,7 +9,7 @@ import { startEnrollmentServer } from "./pons-api-enrollment/server.mjs";
 
 const root = await realpath(fileURLToPath(new URL("../", import.meta.url)));
 if (process.argv.includes("--help")) {
-  console.log("Pons Bot assisted API enrollment for Microsoft Edge.\n--check validates local configuration and Windows encrypted storage without contacting CDP or Pons.\nWithout --check, starts a loopback-only operator page. Wallet creation and enrollment begin only when the operator requests them.\nSee docs/pons-api-enrollment.md. No launch or transaction methods are available.");
+  console.log("Pons Bot automated API enrollment for Microsoft Edge.\n--check validates local configuration and encrypted storage without network requests.\n--edge-launcher saves a private local dashboard launcher instead of printing its token.\n--pipeline-target N explicitly starts/resumes a bounded inventory target (1-200), including validation and production reserve import.\nWithout --pipeline-target, only the local dashboard starts.\nSee docs/pons-api-enrollment.md. No blockchain transaction methods are available.");
 } else {
   let running;
   try {
@@ -31,7 +31,16 @@ if (process.argv.includes("--help")) {
         if (witness.address.toLowerCase() !== env.AUTOMATED_FEE_ADMIN_ADDRESS.toLowerCase()) throw new Error("Pons CDP witness mismatch.");
         client = candidate; return client;
       };
-      try { running = await startEnrollmentServer({ store, cdp }); } catch (error) { await store.close(); throw error; }
+      try {
+        const { productionReservePublisher } = await import("./pons-api-enrollment/publish.mjs");
+        const publishReserve = env.WALLET_SIGNER_TOKEN && env.WALLET_SIGNER_IDEMPOTENCY_SECRET ? productionReservePublisher(env, { cdp }) : undefined;
+        running = await startEnrollmentServer({ store, cdp, publishReserve });
+      } catch (error) { await store.close(); throw error; }
+      const targetIndex = process.argv.indexOf("--pipeline-target");
+      if (targetIndex !== -1) {
+        await running.startPipeline({ target: Number(process.argv[targetIndex + 1]) });
+        console.log("The explicitly requested Pons enrollment pipeline has started. Complete a Cloudflare challenge only if it appears.");
+      }
       let launcher;
       if (process.argv.includes("--edge-launcher")) {
         launcher = path.join(root, ".deployment-private", "pons-api-enrollment", "open-operator.html");
@@ -41,11 +50,12 @@ if (process.argv.includes("--help")) {
         console.log("Local enrollment operator is ready. Open this PRIVATE URL in Microsoft Edge. Do not share it or paste it into chat:");
         console.log(running.url);
       }
-      console.log("No wallets have been created by starting this tool. No live Pons Bot/Vercel/Convex settings are changed.");
+      console.log(targetIndex === -1 ? "Dashboard only: no wallets or keys created. Use Start automated pipeline when ready." : "Only verified reserves are imported into the pinned Pons Bot project; existing user wallets and other projects are unchanged.");
       const stop = async () => { await running.close(); if (launcher) await unlink(launcher).catch(() => {}); process.exit(0); };
       process.once("SIGINT", stop); process.once("SIGTERM", stop);
     }
   } catch {
+    if (running) await running.close().catch(() => {});
     console.error("Enrollment could not start. Verify the Pons workspace, its local CDP/witness settings, Windows DPAPI, and that no operator is already running. Provider errors and secrets are intentionally hidden.");
     process.exitCode = 1;
   }

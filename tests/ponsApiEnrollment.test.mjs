@@ -210,6 +210,13 @@ describe("encrypted inventory", () => {
     const state = { version: 1, wallets: [captureKey(record(), { wallet: address, key })] }; await store.write(state);
     expect(await readFile(store.file, "utf8")).not.toContain(key); expect(await store.read()).toEqual(state);
   });
+  it("serializes concurrent encrypted checkpoints without racing their temporary files", async () => {
+    const directory = await mkdtemp(path.join(os.tmpdir(), "pons-enrollment-test-")); cleanup.push(() => rm(directory, { recursive: true, force: true }));
+    const protect = async (value, decrypt) => decrypt ? Buffer.from(value.slice(7), "base64").toString() : "SEALED:" + Buffer.from(value).toString("base64");
+    const store = new EnrollmentStore(directory, protect); await store.lock(); cleanup.push(() => store.close());
+    await Promise.all([store.write({ version: 1, wallets: [], checkpoint: 1 }), store.write({ version: 1, wallets: [], checkpoint: 2 })]);
+    expect((await store.read()).checkpoint).toBe(2);
+  });
 });
 
 describe("Edge page/provider integration simulation", () => {

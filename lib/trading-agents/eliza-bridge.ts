@@ -21,7 +21,8 @@ export const agentMarketContextSchema = z.object({
   tokens: z.array(z.object({ address: tokenAddress, symbol: z.string().min(1).max(100),
     decimals: z.number().int().min(0).max(255).optional(),
     priceUsd: z.number().finite().positive().optional(), priceObservedAt: z.number().int().positive().optional(), volume24hUsd: z.number().finite().nonnegative().optional() }).strict()).max(100),
-  cashWei: units, holdings: z.array(z.object({ token: tokenAddress, amount: units }).strict()).max(20),
+  positionCount: z.number().int().min(0).max(100).optional(),
+  cashWei: units, holdings: z.array(z.object({ token: tokenAddress, amount: units }).strict()).max(100),
 }).strict();
 export type AgentMarketContext = z.infer<typeof agentMarketContextSchema>;
 

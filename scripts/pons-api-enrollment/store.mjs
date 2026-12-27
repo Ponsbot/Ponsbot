@@ -31,7 +31,7 @@ export class EnrollmentStore {
     catch { throw new Error("Enrollment inventory is locked. Close the other operator process. After a crash, verify it has stopped before removing operator.lock."); }
     await this.lockFile.writeFile(String(process.pid));
   }
-  async close() { if (this.lockFile) { await this.lockFile.close(); await unlink(this.lockPath); this.lockFile = null; } }
+  async close() { await this.pendingWrite; if (this.lockFile) { await this.lockFile.close(); await unlink(this.lockPath); this.lockFile = null; } }
   async read() {
     let ciphertext;
     try { ciphertext = await readFile(this.file, "utf8"); }
@@ -40,9 +40,15 @@ export class EnrollmentStore {
     if (value.version !== 1 || !Array.isArray(value.wallets) || value.wallets.length > 1000) throw new Error("Invalid enrollment inventory.");
     return value;
   }
-  async write(state) {
+  write(state) {
     if (!this.lockFile) throw new Error("Enrollment inventory must be locked before writing.");
-    const ciphertext = await this.protect(JSON.stringify(state));
+    const snapshot = JSON.stringify(state);
+    const next = (this.pendingWrite ?? Promise.resolve()).then(() => this.writeSnapshot(snapshot));
+    this.pendingWrite = next.catch(() => {});
+    return next;
+  }
+  async writeSnapshot(snapshot) {
+    const ciphertext = await this.protect(snapshot);
     const temporary = this.file + ".tmp";
     await writeFile(temporary, ciphertext, { mode: 0o600 });
     const handle = await open(temporary, "r+");

@@ -636,6 +636,7 @@ export const handle = internalAction({
                   d.analysis = comparison.analysis; d.candidates = comparison.candidates; d.currentMarketCapUsd = comparison.currentMarketCapUsd ?? d.currentMarketCapUsd;
                   if (d.selected && !comparison.selected) throw new Error(
                     comparison.analysis.diagnostics.includes("SELECTED_POOL_RANGE_BANDS_INCOMPATIBLE") ? "LP_SELECTED_POOL_RANGE_BANDS_INCOMPATIBLE"
+                        : comparison.analysis.diagnostics.includes("SELECTED_POOL_REFERENCE_PRICE_MISMATCH") ? "LP_REFERENCE_PRICE_DISAGREEMENT"
                         : comparison.analysis.diagnostics.includes("SELECTED_POOL_SETTINGS_INCOMPATIBLE") ? "LP_POOL_SETTINGS_INCOMPATIBLE"
                           : "LP_SELECTED_POOL_UNAVAILABLE",
                   );
@@ -678,7 +679,8 @@ export const handle = internalAction({
       message = preservedSetup ? "⚠️ I couldn’t load your positions just now. Your liquidity setup is unchanged; retry the lookup or continue your setup."
         : code.includes("INVALID_BANDS") ? liquidityResponseLines(d, reservation.publicId).join("\n")
         : code === "LP_NEW_POOL_PRICE_UNVERIFIED" ? "⚠️ I couldn’t independently verify a reliable current price to initialize this new pool. No funds were moved. Reply refresh shortly, or choose an existing pool."
-        : code === "LP_REFERENCE_PRICE_DISAGREEMENT" ? "⚠️ Independent price sources disagree too much to safely initialize this pool. No funds were moved. Reply refresh later, or choose an existing pool."
+        : code === "LP_REFERENCE_PRICE_DISAGREEMENT" ? "⚠️ This pool’s price differs too much from the verified market price. No funds were moved. Reply refresh to check again, or choose a different pool."
+        : code === "LP_REFERENCE_PRICE_UNAVAILABLE" ? "⚠️ I couldn’t verify a reliable current price for this token. No funds were moved. Reply refresh to check again, or cancel."
         : code === "LP_NO_CLAIMABLE_FEES" ? "ℹ️ That position does not currently have LP fees worth collecting, so no gas was spent."
         : code === "LP_TERMINAL_SEARCH_LIMIT" ? "⏳ You’ve reached today’s limit of 30 terminal liquidity pool searches. You can search again tomorrow."
         : code.includes("LP_INVALID_MCAP_RANGE") ? "⚠️ Enter a positive lower and upper dollar MCap, with the lower value first. No funds were moved. Example: $50k to $150k"

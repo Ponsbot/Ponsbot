@@ -2227,7 +2227,10 @@ export async function quoteLiquidityPurchase(owner: Address, token: Address, min
     const pair = launched.pairToken;
     let key: V4PoolKey | undefined;
     if (launched.phase === 2) {
-      const hook = await client.readContract({ address: factory, abi: ponsFactoryAbi, functionName: "memeHook" });
+      // Portal tokens retain their own launch hook even after factory upgrades.
+      const actualFactory = launched.factory ?? factory;
+      const hook = launched.hook ?? await client.readContract({ address: actualFactory, abi: ponsFactoryAbi, functionName: "memeHook" });
+      if (hook === zeroAddress) throw new Error("Invalid liquidity funding hook");
       const order = [pair.toLowerCase(), token.toLowerCase()].sort() as [Address, Address];
       key = { currency0: order[0], currency1: order[1], fee: launched.poolFee, tickSpacing: launched.tickSpacing, hooks: hook };
     }

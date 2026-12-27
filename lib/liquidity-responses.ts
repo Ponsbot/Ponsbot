@@ -159,7 +159,11 @@ function responseLines(d: LiquidityDraft): string[] {
     case "budget": return ["💰 What is your position budget?", "", "Example: $100 or 0.1 ETH"];
     case "analysis": return ["⏳ I couldn’t finish comparing pools. Reply refresh to try again, or cancel."];
     case "pool": {
-      if (!d.candidates.length) return ["🔎 I couldn’t verify a suitable pool. Reply custom pool to continue, or refresh to check again."];
+      if (!d.candidates.length) return d.analysis?.diagnostics.includes("PONS_NATIVE_POOL_NO_LP_FEES")
+        ? ["💧 Pons’s native launch pool doesn’t pay LP fees to added positions. Reply custom pool to create a separate fee-earning Delta Liquidity pool, or refresh to check for other pools."]
+        : d.analysis?.diagnostics.includes("POOL_REFERENCE_PRICE_MISMATCH")
+          ? ["🔎 The pools I found are priced too far from the current Pons market. Reply custom pool to create a separate pool at the verified price, or refresh to check again."]
+          : ["🔎 I couldn’t verify a suitable pool. Reply custom pool to continue, or refresh to check again."];
       const notices = liquidityPoolNotices(d);
       return [
         `💧 Here are the pools I found${d.symbol ? ` for $${d.symbol}` : ""}.`, "",

@@ -50,13 +50,15 @@ export async function enrollReserve({ record, cdp, save, fetcher = fetch, author
     let response;
     try { response = await sessionFetch(`${PONS_ORIGIN}${route}`, { method,
       ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) }); }
-    catch { throw new Error(`Enrollment response uncertain at ${route}. Stop and resume the same reserve.`); }
+    catch { throw Object.assign(new Error(`Enrollment response uncertain at ${route}. Resume the same reserve.`), { retryable: true }); }
     const value = await response.json().catch(() => null);
     if (!response.ok || !value) {
       const code = typeof value?.error === "string" ? value.error : value?.error?.code;
       const safeCode = typeof code === "string" && /^[a-z][a-z0-9_ -]{0,100}$/i.test(code) ? code : "unclassified";
       const failure = new Error(`Pons enrollment paused at ${method} ${route} (HTTP ${response.status}; ${safeCode}). Do not rotate wallets around verification or rate limits.`);
       failure.status = response.status;
+      failure.retryAfter = response.headers.get("retry-after");
+      failure.cloudflare = response.headers.get("cf-mitigated") === "challenge";
       throw failure;
     }
     return value;

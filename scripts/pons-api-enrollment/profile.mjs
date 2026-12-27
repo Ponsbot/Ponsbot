@@ -18,12 +18,16 @@ export async function prepareReserveProfile({ record, cdp, fetcher = fetch, now 
   const wallet = record.address, username = record.profileUsernameCandidate ?? reserveUsername(wallet);
   if (![reserveUsername(wallet), alternateReserveUsername(wallet)].includes(username)) throw new Error("Unrecognized reserve username candidate.");
   const request = async (route, options = {}) => {
-    const response = await fetcher(`${PONS_ORIGIN}${route}`, { ...options, signal: AbortSignal.timeout(15_000), headers: { accept: "application/json", origin: PONS_ORIGIN, ...options.headers } });
+    let response;
+    try { response = await fetcher(`${PONS_ORIGIN}${route}`, { ...options, signal: AbortSignal.timeout(15_000), headers: { accept: "application/json", origin: PONS_ORIGIN, ...options.headers } }); }
+    catch { throw Object.assign(Error("Pons profile request unavailable."), { retryable: true }); }
     const body = await response.json().catch(() => null);
     if (route === "/api/profile/identity" && response.status === 422 && body?.error === "That username is not allowed.") {
       throw Object.assign(new Error("Pons rejected this generated reserve username."), { code: "PONS_RESERVE_USERNAME_REJECTED" });
     }
-    if (!response.ok || !body) throw new Error(`Pons profile check failed (${response.status}) at ${route.split("?")[0]}.`);
+    if (!response.ok || !body) throw Object.assign(new Error(`Pons profile check failed (${response.status}) at ${route.split("?")[0]}.`), {
+      status: response.status, retryAfter: response.headers.get("retry-after"), cloudflare: response.headers.get("cf-mitigated") === "challenge",
+    });
     return body;
   };
   if (verifiedLegal && verifiedLegal.wallet !== wallet.toLowerCase()) throw new Error("Legal verification belongs to another reserve.");

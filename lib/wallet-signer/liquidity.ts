@@ -14,6 +14,7 @@ import { prepareSigned, prepareUnsigned, signPreparedEnvelope, quoteLiquidityPur
 import { planLiquidityFunding, type LiquidityAssetRequirement } from "../liquidity-funding";
 import { estimateActualFees, transactionMaximumCost } from "./gas";
 import { quoteDetails } from "../token-market-cap";
+import { readPonsLiquidityReference } from "../liquidity-pons-reference";
 import type { LiquidityQuotePlan } from "../liquidity-quote";
 import { liquidityClaimPositionSchema, liquidityMarketCapRangeSchema } from "../liquidity-quote";
 import { liquidityExecutionWindowOpen } from "../liquidity-recovery";
@@ -228,7 +229,8 @@ export async function refreshLiquidityOpen(raw: unknown): Promise<LiquidityQuote
   const rawRatio = (Number(sqrt) / 2 ** 96) ** 2 * 10 ** (decimals0 - decimals1);
   const tokenUsd = (tokenIs0 ? rawRatio : 1 / rawRatio) * quoteUsd;
   if (![quoteUsd, tokenUsd].every(value => Number.isFinite(value) && value > 0)) throw new Error("LP_REFERENCE_PRICE_DISAGREEMENT");
-  const externalTokenUsd = await tokenValueAtBlock(token, "1", block.number.toString()).then(value => value.usdValue)
+  const canonicalReference = await readPonsLiquidityReference(c, token, block.number, { ETH: ethUsd });
+  const externalTokenUsd = canonicalReference?.tokenPriceUsd ?? await tokenValueAtBlock(token, "1", block.number.toString()).then(value => value.usdValue)
     .catch(async () => (await quoteDetails(c, token)).usd).catch(() => tokenUsd);
   if (!Number.isFinite(externalTokenUsd) || externalTokenUsd <= 0 || Math.abs(Math.log(tokenUsd / externalTokenUsd)) > Math.log(1.2)) throw new Error("LP_REFERENCE_PRICE_DISAGREEMENT");
   const bands = originalBands.map((band, index) => ({ tickLower: band.tickLower, tickUpper: band.tickUpper, weight: plan.bandWeights![index] }));
@@ -239,19 +241,45 @@ export async function refreshLiquidityOpen(raw: unknown): Promise<LiquidityQuote
   if (!(value0 + value1 > 0)) throw new Error("LP_OPEN_REFRESH_NOT_ALLOWED");
   const target0 = parseUnits((plan.requestedBudgetUsd * value0 / (value0 + value1) / usd0).toFixed(Math.min(decimals0, 18)), decimals0);
   const target1 = parseUnits((plan.requestedBudgetUsd * value1 / (value0 + value1) / usd1).toFixed(Math.min(decimals1, 18)), decimals1);
+  const [nativeBalance, fees] = await Promise.all([
+    c.getBalance({ address: owner, blockNumber: block.number }), estimateActualFees(c),
+  ]);
   const capacity = async (asset: Address, target: bigint) => {
-    if (asset === zeroAddress) {
-      const balance = await c.getBalance({ address: owner, blockNumber: block.number }), reserve = parseEther("0.002");
-      return balance > reserve ? target < balance - reserve ? target : balance - reserve : 0n;
-    }
+    if (asset === zeroAddress) return target < nativeBalance ? target : nativeBalance;
     const [balance, allowance] = await Promise.all([
       c.readContract({ address: asset, abi: erc20Abi, functionName: "balanceOf", args: [owner], blockNumber: block.number }),
       c.readContract({ address: asset, abi: erc20Abi, functionName: "allowance", args: [owner, A.manager], blockNumber: block.number }),
     ]);
     return [target, balance, allowance].reduce((minimum, value) => value < minimum ? value : minimum);
   };
-  const [maximum0, maximum1] = await Promise.all([capacity(key.currency0, target0), capacity(key.currency1, target1)]);
-  const rungs = fundLiquidityBands(bands, sqrt, maximum0, maximum1, plan.version === 4 ? plan.slippageBps : 0);
+  let [maximum0, maximum1] = await Promise.all([capacity(key.currency0, target0), capacity(key.currency1, target1)]);
+  const slippageBps = plan.slippageBps;
+  const tick = liquidityTickAtSqrt(sqrt), guard = Math.ceil(Math.log(1 + slippageBps / 10_000) / Math.log(1.0001));
+  const deadline = decoded.functionName === "openV4" ? decoded.args[2] : decoded.args[4];
+  const build = () => {
+    const rungs = fundLiquidityBands(bands, sqrt, maximum0, maximum1, plan.version === 4 ? slippageBps : 0);
+    return { rungs, call: prepareLiquidityOpen({ version: plan.version, pool: plan.poolId as Address, key, bands: rungs, deadline,
+      minimumTick: tick - guard, maximumTick: tick + guard, slippageBps }) };
+  };
+  let formed = build(), gasVerified = false;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    // Override only native ETH to measure gas. Actual token balances and
+    // allowances remain binding; this never authorizes another funding buy.
+    const simulated = await c.simulateCalls({ account: owner, blockNumber: block.number,
+      calls: [{ to: formed.call.to, data: formed.call.data, value: BigInt(formed.call.value) }],
+      stateOverrides: [{ address: owner, balance: parseEther("1000000") }], validation: false });
+    const result = simulated.results[0];
+    if (simulated.results.length !== 1 || result?.status !== "success") throw new Error(`LP_SIMULATION_FAILED:open:${result?.error?.message ?? "incomplete or reverted"}`);
+    const reserve = transactionMaximumCost(0n, result.gasUsed, fees.maxFeePerGas);
+    if (BigInt(formed.call.value) + reserve <= nativeBalance) { gasVerified = true; break; }
+    if (nativeBalance <= reserve || key.currency0 !== zeroAddress && key.currency1 !== zeroAddress) throw new Error("LP_INSUFFICIENT_GAS");
+    const available = nativeBalance - reserve;
+    if (key.currency0 === zeroAddress) maximum0 = maximum0 < available ? maximum0 : available;
+    else maximum1 = maximum1 < available ? maximum1 : available;
+    formed = build();
+  }
+  if (!gasVerified) throw new Error("LP_INSUFFICIENT_GAS");
+  const { rungs, call: refreshedCall } = formed;
   const actual0 = rungs.reduce((sum, rung) => sum + rung.amount0, 0n), actual1 = rungs.reduce((sum, rung) => sum + rung.amount1, 0n);
   const depositedUsd = Number(formatUnits(actual0, decimals0)) * usd0 + Number(formatUnits(actual1, decimals1)) * usd1;
   const fillBps = Math.floor(depositedUsd / plan.requestedBudgetUsd * 10_000);
@@ -261,10 +289,6 @@ export async function refreshLiquidityOpen(raw: unknown): Promise<LiquidityQuote
   // surplus untouched. Never open dust just to report success.
   const partialReprice = fillBps < plan.minimumFillBps;
   if (!Number.isFinite(fillBps) || fillBps <= 0 || partialReprice && (fillBps < 1000 || depositedUsd < 10)) throw new Error(`LP_REPRICE_UNDERFILLED:${fillBps}`);
-  const tick = liquidityTickAtSqrt(sqrt), guard = Math.ceil(Math.log(1 + plan.slippageBps / 10_000) / Math.log(1.0001));
-  const deadline = decoded.functionName === "openV4" ? decoded.args[2] : decoded.args[4];
-  const refreshedCall = prepareLiquidityOpen({ version: plan.version, pool: plan.poolId as Address, key, bands: rungs, deadline,
-    minimumTick: tick - guard, maximumTick: tick + guard, slippageBps: plan.slippageBps });
   await c.call({ account: owner, to: refreshedCall.to, data: refreshedCall.data, value: BigInt(refreshedCall.value), blockNumber: block.number });
   const body = { ...plan };
   Reflect.deleteProperty(body, "proof");
@@ -404,7 +428,8 @@ export async function quoteLiquidity(raw: unknown): Promise<LiquidityQuotePlan> 
     // than the launch-market-cap reader (and don't assume a perfect $1 peg).
     const usdgPrice = () => liquidityUsdgUsdPrice(c, block.number, ethUsd);
     const quoteUsd = f.pair === "ETH" ? ethUsd : await usdgPrice();
-    const tokenUsd = token === A.weth ? ethUsd : token === A.usdg ? await usdgPrice() : sqrt === 0n
+    const canonicalReference = token === A.weth || token === A.usdg ? null : await readPonsLiquidityReference(c, token, block.number, { ETH: ethUsd });
+    const tokenUsd = token === A.weth ? ethUsd : token === A.usdg ? await usdgPrice() : canonicalReference?.source === "pons_v3" ? canonicalReference.tokenPriceUsd : sqrt === 0n
       ? await Promise.allSettled([
           tokenValueAtBlock(token, "1", block.number.toString()).then(value => ({ source: "pons_onchain" as const, value: value.usdValue })),
           quoteDetails(c, token).then(value => ({ source: "robinhood_reference" as const, value: value.usd })),

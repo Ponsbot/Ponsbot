@@ -13,7 +13,7 @@ const token = `0x${"1".repeat(40)}`, now = Date.parse("2026-09-12T20:00:00Z");
 const policy = { intervalMs: 2700000, maxTradeWei: "10000000000000000", maxDailyTurnoverWei: "1000000000000000000", maxGasPerTradeWei: "1000000000000000",
   maxDailyGasWei: "10000000000000000", reserveWei: "1000000000000000", maxPositions: 20, maxSlippageBps: 300, maxTradesPerDay: 32 };
 const context: AgentMarketContext = { agentId: "agent123456", cycleId: "cycle1", policyVersion: 1, observedAt: now,
-  strategy: "Be thoughtful", policy, character: { name: "Moss", description: "A patient bot" }, tokens: [{ address: token, symbol: "TEST" }],
+  strategy: "Be thoughtful", policy, character: { name: "Moss", description: "A patient bot" }, tokens: [{ address: token, symbol: "TEST", decimals: 6, priceUsd: 1, priceObservedAt: now }],
   cashWei: "100000000000000000", holdings: [] };
 const markets: AgentMarkets = { observedAt: now, ethUsd: 2000, gasPriceWei: "1000000", tokens: [{ address: token, symbol: "TEST", decimals: 6, priceUsd: 1, priceObservedAt: now }] };
 beforeEach(() => {

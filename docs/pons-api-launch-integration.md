@@ -8,6 +8,8 @@ migrated, replaced, or funded. Other projects and their credentials are out of s
 ## Assignment and signing
 
 Verified reserves are imported through `scripts/import-pons-api-reserves.mjs`.
+The local automated Edge enrollment pipeline can also validate and import each
+reserve as it finishes; see [pons-api-enrollment.md](pons-api-enrollment.md).
 Without `--import` it only reports candidate counts. The importing process pins
 the Pons workspace and Convex deployment, uses only its `.env.local`, verifies the
 CDP admin witness and each reserve account, rechecks `/v1/account/limits`, and

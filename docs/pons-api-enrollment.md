@@ -1,14 +1,72 @@
-# Assisted Pons API enrollment in Microsoft Edge
+# Automated Pons API enrollment in Microsoft Edge
 
-This is a **local operator tool**, not a production launch integration. Nothing is
-added to the website, Convex, Vercel, existing user-wallet assignment, or old vaults.
-It creates no wallets merely by starting. It never submits blockchain transactions.
+This is a local Pons-only provisioning tool. The automated pipeline creates missing
+reserves, operates Pons's normal website forms, signs exact reviewed messages,
+captures keys encrypted, validates them, and imports verified reserves into the
+existing production pool. It does not migrate existing users, deploy code, edit
+secrets, or submit blockchain transactions. Arc/Argos projects are out of scope.
+
+## Automated pipeline (Edge helper 0.3.0)
+
+Normal enrollment has no per-wallet operator signing or approval clicks. **Only
+an actual Cloudflare challenge needs a human.** The helper never clicks inside
+the challenge frame, obtains solver tokens, or bypasses verification. When the
+challenge is completed normally, the same wallet resumes automatically, including
+when the success widget remains visible.
+
+After the one-time Edge extension setup below, start the dashboard and pipeline:
+
+```powershell
+npm run pons-api:enroll -- --edge-launcher --pipeline-target 200
+```
+
+The number is the **total saved inventory target**, not 200 additional wallets.
+Existing saved identities are reused; only missing wallets are planned. Starting
+without `--pipeline-target` opens the dashboard without creating or enrolling
+anything. Its **Start automated pipeline** button provides the same operation.
+After editing/reloading the extension or restarting the operator, reconnect the
+extension to that operator session once. Do not run a second operator over the
+same inventory. An older running operator keeps its old implementation until it
+is stopped and restarted; loading new files is not evidence a batch is running.
+
+The pipeline automatically:
+
+1. Journals account names before creating wallets with the Pons CDP witness.
+2. Prepares the normal wallet-bound profile and selects the enrollment provider.
+3. Signs only the recognized, fresh, origin/chain/wallet/terms-bound messages.
+4. Operates normal Verify, Unlock and Create key forms. Key submission is journaled
+   immediately before the website's actual POST, not while its handler waits for
+   Cloudflare. No hidden key-creation endpoint client is added.
+5. Captures the normal key response into Windows DPAPI storage. A local save
+   failure retries capture from page memory without requesting another key.
+6. Locks the normal key-management form, validates `/v1/account/limits`, obtains
+   the production signer's matching-key proof, and imports address-bound
+   AES-GCM ciphertext into the pinned Pons Convex deployment.
+7. Advances to the next reserve. The existing production wallet-provisioning
+   mutation assigns a ready reserve atomically only for an eligible new launch;
+   this operator never chooses or changes an X user's wallet.
+
+Temporary failures retry the same wallet up to five times, starting at five
+minutes with exponential backoff. `Retry-After` is honored across the whole
+pipeline and saved encrypted across restarts; another wallet is not tried during
+the cooldown. A definitive refused creation can be retried after its cooldown.
+An uncertain creation cannot be replayed: recover the existing key through the
+normal Show key control if available, otherwise stop safely. Identity mismatches,
+changed authorization, access restrictions, and exhausted retries are failures,
+not instructions to perform manual enrollment or bypass controls.
+
+DPAPI is local staging protection. Once imported, the deployed signer uses the
+production encrypted reserve, not this PC's DPAPI file. Local progress and browser
+storage contain no raw key. Inventory writes are serialized and atomic.
+
+The individual-wallet and older batch controls documented below remain available
+for diagnostics; they are not the automated pipeline's normal path.
 
 ## Intended division of work
 
-After one-time Edge setup, Codex operates the local dashboard and Pons page:
-create/select a reserve wallet, connect it, sign in, unlock key management, and
-request a key. **The user's enrollment step is completing Pons's verification.**
+After one-time Edge setup, the pipeline operates the normal dashboard and Pons
+forms. **The user's per-wallet enrollment step exists only if Cloudflare presents
+a human challenge.**
 The extension does not solve Turnstile, forge verification tokens, silently accept
 legal terms, revoke keys, or bypass enrollment restrictions. If Pons introduces another
 consent requirement, unavailable keys, or an unknown message, stop and report it.
@@ -57,7 +115,7 @@ the clipboard rather than rendering it on screen.
 2. Select **Enroll this wallet**. Check the displayed address matches Pons's
    selected wallet. For the next wallet, reload Pons and sign in as that wallet;
    do not carry another wallet's session forward.
-3. Use Pons's regular sign-in and **Unlock** controls. The extension relays only
+3. In individual-wallet mode, use Pons's regular sign-in and **Unlock** controls. The extension relays only
    an exact, fresh, origin/chain/wallet-bound `wallet-session` message, or the exact
    API-key challenge observed from Pons's normal challenge response. Because the
    grant template is not published, Codex reviews and approves its exact text in
@@ -75,7 +133,7 @@ the clipboard rather than rendering it on screen.
    inventory and covers subsequent reserve wallets using the same terms version.
    New versions require a new review and authorization. Do not accept materially
    changed terms using this standing instruction.
-4. Let the user complete the Cloudflare verification. Codex uses the normal
+4. If a human Cloudflare challenge appears, let the user complete it. The automated pipeline uses the normal
    **Create key** control when verification is ready. No hidden key-creation calls
    are made by the extension. Persistent-key creation must receive the applicable
    action-time approval; explain the wallet and scope at the verification handoff.
@@ -110,10 +168,9 @@ the clipboard rather than rendering it on screen.
 
 - No user assignment or recycling, key rotation to evade limits, shared quota pool,
   live Launch API submissions, or replacement of existing users' wallets.
-- A separate owner-bound signer mapping and Launch API workflow are now staged
-  locally; see [pons-api-launch-integration.md](pons-api-launch-integration.md).
-  They still require Pons-only deployment and encrypted reserve import before
-  these reserves can become real users' wallets.
+- The individual-wallet mode alone does not import reserves. The automated
+  pipeline imports verified reserves through the existing production interface;
+  see [pons-api-launch-integration.md](pons-api-launch-integration.md).
 - No automatic transfer of creator rights or changes to old fee contracts.
 
 ## Live compatibility evidence and remaining checks

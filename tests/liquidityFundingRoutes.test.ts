@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { decodeFunctionData, parseAbi, parseEther, zeroAddress, type Address, type Hex } from "viem";
 import { DELTA_LIQUIDITY as A } from "../lib/liquidity-workflow";
 import { LIQUIDITY_TEST_WALLET } from "./liquidityFixtures";
+import { PONS_V3_FACTORY } from "../lib/pons-v3";
 const rpc = vi.hoisted(() => ({ readContract: vi.fn(), simulateContract: vi.fn() }));
 vi.mock("viem", async original => ({ ...await original<typeof import("viem")>(), createPublicClient: () => rpc }));
 vi.mock("../lib/shared-wallet-execution-cache", () => ({
@@ -107,5 +108,23 @@ describe("read-only LP funding route calldata", () => {
     const plan = await quoteLiquidityPurchase(owner, A.weth, 123n, 100);
     expect(plan.nativeInput).toBe(123n); expect(plan.calls[0]).toMatchObject({ to: A.weth, purpose: "funding_wrap", value: "123" });
     expect(rpc.readContract).not.toHaveBeenCalled();
+  });
+  it.each([zeroAddress, A.usdg])("uses the token-specific portal hook for funding a token paired with %s", async pairToken => {
+    const actualHook = "0x3333333333333333333333333333333333333333";
+    const read = rpc.readContract.getMockImplementation()!;
+    rpc.readContract.mockImplementation(async (request: { address: string; functionName: string; args?: readonly unknown[] }) => {
+      if (request.functionName === "getLaunchedToken") return request.address.toLowerCase() === PONS_V3_FACTORY.toLowerCase() && request.args?.[0] === token ? { exists: true, phase: 2, pairToken, poolFee: 0, tickSpacing: 200 } : { exists: false };
+      if (request.functionName === "hookOf") return actualHook;
+      if (request.functionName === "memeHook") throw new Error("Must not use the legacy or latest global hook");
+      return read(request);
+    });
+    const simulate = rpc.simulateContract.getMockImplementation()!;
+    rpc.simulateContract.mockImplementation(async request => request.functionName === "quoteExactInputSingle" ? { result: [request.args[0].exactAmount * 1_000_000_000n, 100000n] } : simulate(request));
+    const plan = await quoteLiquidityPurchase(owner, token, parseEther("1000"), 100);
+    const quotes = rpc.simulateContract.mock.calls.map(([r]) => r).filter(r => r.functionName === "quoteExactInputSingle");
+    expect(quotes.length).toBeGreaterThan(0);
+    expect(quotes.every(r => r.args[0].poolKey.hooks === actualHook && r.args[0].poolKey.fee === 0)).toBe(true);
+    expect(plan.calls.at(-1)!.data.toLowerCase()).toContain(actualHook.slice(2));
+    expect(plan.calls.every(c => c.purpose !== "sign")).toBe(true);
   });
 });

@@ -85,7 +85,7 @@ export function captureKey(record, { wallet, key, id }, now = Date.now()) {
 
 export function publicInventory(state) {
   return { version: state.version, selectedId: state.selectedId,
-    wallets: state.wallets.map(({ id, name, address, status, createdAt, capturedAt, keyFingerprint }) => ({ id, name, address, status, createdAt, capturedAt, keyFingerprint })) };
+    wallets: state.wallets.map(({ id, name, address, status, createdAt, capturedAt, keyFingerprint, apiVerifiedAt, productionImportedAt }) => ({ id, name, address, status, createdAt, capturedAt, keyFingerprint, apiVerifiedAt, productionImportedAt })) };
 }
 
 export function validateCount(count) {

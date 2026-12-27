@@ -6,12 +6,14 @@ import { DELTA_LIQUIDITY as A } from "../lib/liquidity-workflow";
 import { liquiditySqrtTick } from "../lib/liquidity-math";
 const rpc = vi.hoisted(() => ({ readContract: vi.fn(), getBlockNumber: vi.fn(), getLogs: vi.fn() }));
 const gecko = vi.hoisted(() => vi.fn());
+const canonical = vi.hoisted(() => vi.fn());
 vi.mock("viem", async original => ({ ...await original<typeof import("viem")>(), createPublicClient: () => rpc }));
 vi.mock("../lib/gecko-shared", () => ({ geckoSharedFetch: gecko }));
-import { discoverLiquidityPools, liquidityReferencePrice, selectLiquidityCandidates } from "../lib/liquidity-markets";
+vi.mock("../lib/liquidity-pons-reference", async original => ({ ...await original<typeof import("../lib/liquidity-pons-reference")>(), readPonsLiquidityReference: canonical }));
+import { discoverLiquidityPools, liquidityReferencePrice, selectLiquidityCandidates, liquidityDescriptorHint } from "../lib/liquidity-markets";
 const token: Address = "0xb1e9b822b81bbbdab375f7f4d86e44fa04d12b07", pool: Address = "0x1111111111111111111111111111111111111111";
 beforeEach(() => {
-  vi.resetAllMocks(); rpc.getBlockNumber.mockResolvedValue(100n); vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("No external network in tests")));
+  vi.resetAllMocks(); canonical.mockResolvedValue(null); rpc.getBlockNumber.mockResolvedValue(100n); vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("No external network in tests")));
   gecko.mockImplementation(async () => new Response(JSON.stringify({ data: [{ attributes: { address: pool, base_token_price_usd: ".001", quote_token_price_usd: "2000", volume_usd: { h1: "10000" }, transactions: { h1: { buys: 20, sells: 10 } } }, relationships: { base_token: { data: { id: `robinhood_${token}` } }, quote_token: { data: { id: `robinhood_${A.weth}` } } } }] }), { headers: { "x-market-observed-at": String(Date.now()) } }));
   rpc.readContract.mockImplementation(async ({ functionName, args }: { functionName: string; args?: unknown[] }) => {
     if (functionName === "symbol") return "TEST"; if (functionName === "decimals") return 18;
@@ -26,6 +28,25 @@ beforeEach(() => {
 });
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 describe("verified liquidity discovery and pricing", () => {
+  it("recovers a provider fee hint only when the complete hookless key matches its pool ID", () => {
+    const key = liquidityPoolKey(token, "ETH", 4, 9000, 90), id = liquidityPoolId(key);
+    expect(liquidityDescriptorHint(token, id, "PONSBOT / WETH 0.9%")).toEqual({ version: 4, pair: "ETH", fee: 9000, spacing: 90 });
+    expect(liquidityDescriptorHint(token, id, "PONSBOT / WETH 0.3%")).toBeNull();
+    expect(liquidityDescriptorHint(token, liquidityPoolId({ ...key, hooks: pool }), "PONSBOT / WETH 0.9%")).toBeNull();
+  });
+  it("filters stale pool prices before offering them, even with a large provider reserve value", async () => {
+    canonical.mockResolvedValue({ source: "pons_v2", tokenPriceUsd: .00001, marketCapUsd: 10000, nativePoolPaysLpFees: false });
+    const result = await discoverLiquidityPools(token, 100, { ETH: 2000, USDG: 1 });
+    expect(result.candidates).toEqual([]); expect(result.analysis.diagnostics).toContain("POOL_REFERENCE_PRICE_MISMATCH");
+    expect(result.currentMarketCapUsd).toBe(10000);
+  });
+  it("retains a compatible pool while excluding a zero-LP-fee Pons native pool", async () => {
+    canonical.mockResolvedValue({ source: "pons_v3", tokenPriceUsd: .001, marketCapUsd: 1e6, poolId: `0x${"a".repeat(64)}`, nativePoolPaysLpFees: false });
+    const result = await discoverLiquidityPools(token, 100, { ETH: 2000, USDG: 1 });
+    expect(result.candidates.some(c => c.id === pool)).toBe(true);
+    expect(result.candidates.some(c => c.id === `0x${"a".repeat(64)}`)).toBe(false);
+    expect(result.analysis.diagnostics).toContain("PONS_NATIVE_POOL_NO_LP_FEES");
+  });
   it("keeps the busiest pools plus the largest and deepest alternatives", () => {
     const rows = Array.from({ length: 10 }, (_, i) => ({ id: `pool-${i}`, reserveUsd: i * 100, activeDepthUsd: (9 - i) * 10, volumeHourUsd: i > 2 && i < 8 ? 10000 : 0 }) as LiquidityCandidate);
     const shortlist = selectLiquidityCandidates(rows);

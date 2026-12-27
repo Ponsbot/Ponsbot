@@ -5,15 +5,17 @@ import { recoverMessageAddress } from "viem";
 import { CHAIN_ID, PORT, TERMS_VERSION, CDP_ACCOUNT_NAME, reserveAccountName, captureKey, equalToken, observeGrant, personalMessage, publicInventory, signatureKind, validateCount } from "./core.mjs";
 import { enrollReserve, KEY_TERMS_VERSION, validateKeyChallenge } from "./enroll.mjs";
 import { alternateReserveUsername } from "./profile.mjs";
+import { enrollmentRecovery } from "./recovery.mjs";
 
 const UI = new URL("./ui/", import.meta.url);
 const forbidden = new Set(["eth_sendTransaction", "eth_sendRawTransaction", "eth_sign", "eth_signTypedData", "eth_signTypedData_v4", "wallet_sendCalls", "wallet_addEthereumChain"]);
 
-export async function startEnrollmentServer({ store, cdp, port = PORT, operatorToken = randomBytes(32).toString("hex"), bridgeToken = randomBytes(32).toString("hex"), apiFetcher = fetch, batchPrepare = enrollReserve, batchDelayMs = 5000 }) {
+export async function startEnrollmentServer({ store, cdp, port = PORT, operatorToken = randomBytes(32).toString("hex"), bridgeToken = randomBytes(32).toString("hex"), apiFetcher = fetch, batchPrepare = enrollReserve, batchDelayMs = 5000, publishReserve, retryBaseMs = 300_000 }) {
   const state = await store.read();
   let busy = false, active = false, stopped = false;
   const grants = new Map(), signed = new Map(), verifiedSessions = new Map(), signatureCache = new Map(), audit = [];
   let batch = { running: false, phase: "idle", reason: null }, batchIds = new Set(), advanceTimer = null;
+  let pipeline = false, publish = false, retryAttempt = 0;
   const origin = `http://127.0.0.1:${port}`;
   const selected = () => state.wallets.find(wallet => wallet.id === state.selectedId);
   const event = (kind, text) => { audit.push({ at: new Date().toISOString(), kind, text }); if (audit.length > 60) audit.shift(); };
@@ -25,7 +27,8 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
   };
   const batchStatus = () => ({ ...batch, target: batchIds.size, selectedId: state.selectedId,
     verified: state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.apiVerifiedAt).length,
-    captured: state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.status === "key_captured").length });
+    captured: state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.status === "key_captured").length,
+    imported: state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.productionImportedAt).length, pipeline, publish });
   function clearSigning() {
     for (const grant of grants.values()) grant.waiting?.reject();
     grants.clear(); signed.clear(); verifiedSessions.clear(); signatureCache.clear();
@@ -35,32 +38,66 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
     if (advanceTimer) clearTimeout(advanceTimer); advanceTimer = null;
     event("batch_paused", reason);
   }
+  async function recoverBatch(error) {
+    if (!pipeline) { pauseBatch("The batch preparation or verification step did not finish. Resume the same reserve after review."); return; }
+    const recovery = enrollmentRecovery(error, retryAttempt, Date.now(), retryBaseMs);
+    if (recovery.kind === "cloudflare") {
+      active = selected()?.status === "wallet_ready";
+      batch = { running: true, phase: "cloudflare", reason: "Complete the Cloudflare challenge in the Pons tab. Enrollment resumes automatically afterward." };
+      event("cloudflare", batch.reason); return;
+    }
+    if (recovery.kind === "retry") {
+      retryAttempt++; active = false; clearSigning();
+      batch = { running: true, phase: "cooldown", retryAt: recovery.retryAt, reason: `Automatic same-wallet retry ${retryAttempt}/5. No other wallet will be tried during this cooldown.` };
+      state.pipelineCooldown = { retryAt: recovery.retryAt, attempt: retryAttempt, walletId: state.selectedId };
+      try { await store.write(state); }
+      catch { active = false; pauseBatch("Encrypted retry journal could not be saved. No further enrollment was attempted."); return; }
+      event("retry", batch.reason); scheduleAdvance(Math.min(recovery.retryAt - Date.now(), 2_147_000_000), true); return;
+    }
+    active = false; clearSigning();
+    batch = { running: false, phase: "failed", reason: recovery.reason };
+    event("batch_failed", recovery.reason);
+  }
   async function verifyReserve(record) {
-    const response = await apiFetcher("https://launchapi.ponsfamily.com/v1/account/limits", {
+    let response;
+    try { response = await apiFetcher("https://launchapi.ponsfamily.com/v1/account/limits", {
       headers: { authorization: `Bearer ${record.apiKey}`, accept: "application/json", "user-agent": "PonsBot-ReserveEnrollment/1.0" },
       redirect: "error", signal: AbortSignal.timeout(20_000),
-    });
+    }); } catch { throw Object.assign(Error("Account verification unavailable."), { retryable: true }); }
     const value = await response.json().catch(() => null);
-    if (!response.ok || value?.wallet?.toLowerCase() !== record.address.toLowerCase()) throw new Error(`Account verification paused (HTTP ${response.status}).`);
+    if (!response.ok || value?.wallet?.toLowerCase() !== record.address.toLowerCase()) throw Object.assign(new Error(`Account verification paused (HTTP ${response.status}).`), { status: response.status, retryAfter: response.headers.get("retry-after") });
     record.apiVerifiedAt = new Date().toISOString(); await store.write(state);
     event("api_verified", `API key verified for ${record.address}. No launch was submitted.`);
   }
-  function scheduleAdvance() {
+  function scheduleAdvance(delay = batchDelayMs, preservePhase = false) {
     if (!batch.running || advanceTimer) return;
-    batch.phase = "preparing";
+    if (!preservePhase) batch.phase = "preparing";
     advanceTimer = setTimeout(async () => {
       advanceTimer = null;
       if (!batch.running || stopped) return;
+      if (batch.retryAt && batch.retryAt > Date.now()) { scheduleAdvance(Math.min(batch.retryAt - Date.now(), 2_147_000_000), true); return; }
+      delete batch.retryAt;
       if (busy) { scheduleAdvance(); return; }
       try {
         await exclusive(async () => {
-          for (const wallet of state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.status === "key_captured" && !wallet.apiVerifiedAt)) {
+          if (pipeline && state.wallets.some(wallet => batchIds.has(wallet.id) && wallet.status === "planned")) await provision();
+          for (const wallet of state.wallets.filter(wallet => batchIds.has(wallet.id) && wallet.status === "key_captured" && (!wallet.apiVerifiedAt || publish && !wallet.productionImportedAt))) {
             if (!batch.running || stopped) return;
-            batch.phase = "verifying"; await verifyReserve(wallet);
+            state.selectedId = wallet.id;
+            batch.phase = "verifying";
+            if (!wallet.apiVerifiedAt) await verifyReserve(wallet);
+            if (!batch.running || stopped) return;
+            if (publish && !wallet.productionImportedAt) {
+              batch.phase = "importing"; await publishReserve(wallet);
+              wallet.productionImportedAt = new Date().toISOString(); await store.write(state);
+              event("reserve_imported", `Verified reserve ${wallet.address} is in the Pons production pool. User assignment remains atomic and launch-triggered.`);
+            }
+            retryAttempt = 0; delete state.pipelineCooldown; await store.write(state);
           }
           if (!batch.running || stopped) return;
           const wallet = state.wallets.find(wallet => batchIds.has(wallet.id) && wallet.status === "wallet_ready");
           if (!wallet) { batch = { running: false, phase: "complete", reason: null }; active = false; clearSigning(); event("batch_complete", "All authorized reserve keys are enrolled and verified."); return; }
+          state.selectedId = wallet.id; await store.write(state);
           batch.phase = "preparing";
           if (!wallet.profilePreparedAt) {
             const client = await cdp();
@@ -85,16 +122,17 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
           }
           if (!batch.running || stopped) return;
           clearSigning(); state.selectedId = wallet.id; await store.write(state); active = true;
-          batch.phase = "browser";
+          batch.phase = "browser"; batch.reason = null;
           event("selected", `Browser batch selected ${wallet.address}. One reserve per distinct future X user.`);
         });
       } catch (error) {
+        if (pipeline) { await recoverBatch(error); return; }
         active = false;
         const message = typeof error.message === "string" && /^(Pons enrollment paused|Account verification paused|Legal acceptance was not confirmed|The wallet-derived Pons username|Wallet screening|Unrecognized legal|Pons profile check failed|Pons rejected this generated reserve username)/.test(error.message)
           ? error.message.slice(0, 260) : "The batch preparation or verification step did not finish. Resume the same reserve after review.";
         pauseBatch(message);
       }
-    }, batchDelayMs);
+    }, Math.max(0, delay));
   }
   function fail(message, code = 400) { throw Object.assign(new Error(message), { safe: true, status: code }); }
   async function exclusive(fn) {
@@ -105,8 +143,42 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
   async function bridge({ method, params = [] }) {
     if (forbidden.has(method)) fail("Transactions, typed-data signatures, and raw signing are disabled.");
     const record = selected();
-    if (method === "selection") return { address: active ? record?.address ?? null : null, active, captured: record?.status === "key_captured", autoBatch: batchStatus() };
-    if (method === "batchPause") { if (batch.running) pauseBatch("The Edge helper paused this reserve for verification or review."); return batchStatus(); }
+    if (method === "selection") return { address: active ? record?.address ?? null : null, active, captured: record?.status === "key_captured", recoverKey: Boolean(record?.browserKeyCreationRequestedAt && record.status === "wallet_ready"), autoBatch: batchStatus() };
+    if (method === "batchPause") { if (batch.running) { if (pipeline) await recoverBatch({}); else pauseBatch("The Edge helper paused this reserve for verification or review."); } return batchStatus(); }
+    if (method === "batchChallenge") return exclusive(async () => {
+      if (!pipeline || !batch.running || !record || params[0]?.toLowerCase() !== record.address?.toLowerCase()) fail("Challenge wallet mismatch.");
+      if (params[1] === true && ["browser", "cloudflare"].includes(batch.phase)) {
+        if (params[2] === 403 && record.browserKeyCreationRequestedAt) {
+          record.browserKeyCreationRejectedAt = new Date().toISOString(); delete record.browserKeyCreationRequestedAt; await store.write(state);
+        }
+        await recoverBatch({ cloudflare: true });
+      }
+      else if (params[1] === false && batch.phase === "cloudflare") {
+        batch = { running: true, phase: "browser", reason: null }; active = record.status === "wallet_ready";
+        event("cloudflare_cleared", "Cloudflare challenge cleared. Continuing this same wallet automatically.");
+      }
+      return batchStatus();
+    });
+    if (method === "batchFault") return exclusive(async () => {
+      if (!pipeline || !batch.running || !record || params[0]?.toLowerCase() !== record.address?.toLowerCase()) fail("Failure wallet mismatch.");
+      if (batch.phase === "cooldown") return batchStatus();
+      const fault = params[1];
+      if (!fault || !["network", "http", "stalled", "unsafe"].includes(fault.kind)) fail("Invalid enrollment failure.");
+      if (fault.kind === "unsafe") { await recoverBatch({}); return batchStatus(); }
+      if (fault.kind === "http" && fault.status === 429 && record.browserKeyCreationRequestedAt) {
+        record.browserKeyCreationRejectedAt = new Date().toISOString(); delete record.browserKeyCreationRequestedAt; await store.write(state);
+      }
+      if (record.browserKeyCreationRequestedAt && record.status === "wallet_ready") {
+        // Never replay an uncertain create. The page may recover its existing
+        // key with the normal Show key control, but cannot create another.
+        record.browserRecoveryCount = (record.browserRecoveryCount ?? 0) + 1; await store.write(state);
+        if (record.browserRecoveryCount > 2) { await recoverBatch({}); return batchStatus(); }
+        active = true; batch = { running: true, phase: "browser", reason: "Recovering the same key; creation will not be repeated." };
+        event("key_recovery", batch.reason);
+      } else await recoverBatch({ status: Number(fault.status), retryAfter: typeof fault.retryAfter === "string" ? fault.retryAfter.slice(0, 128) : undefined,
+        retryable: ["network", "stalled"].includes(fault.kind) });
+      return batchStatus();
+    });
     if (method === "batchLocked") {
       if (!batch.running || record?.status !== "key_captured" || params[0]?.toLowerCase() !== record.address.toLowerCase()) fail("Only the captured current reserve may advance.");
       active = false; scheduleAdvance(); return batchStatus();
@@ -130,16 +202,17 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
       if (batch.running && batchIds.has(record.id)) {
         const nonce = /^Nonce: (.+)$/m.exec(grant.message)?.[1];
         try { validateKeyChallenge({ message: grant.message, nonce }, record.address); }
-        catch { pauseBatch("Pons changed its key authorization. No signature was made."); fail("Unrecognized batch key authorization. No signature was made."); }
+        catch { if (pipeline) await recoverBatch({}); else pauseBatch("Pons changed its key authorization. No signature was made."); fail("Unrecognized batch key authorization. No signature was made."); }
         grant.approved = true;
         event("grant_reviewed", `Exact version-bound batch key authorization approved for ${record.address}.`);
       }
       grants.set(record.id, grant); return true;
     }
-    if (method === "batchBeforeCreate") return exclusive(async () => {
+    if (["batchBeforeCreate", "batchCanCreate"].includes(method)) return exclusive(async () => {
       if (!batch.running || batch.phase !== "browser" || !batchIds.has(record.id) || params[0]?.toLowerCase() !== record.address.toLowerCase()
         || verifiedSessions.get(record.id) !== record.address.toLowerCase() || !signed.get(record.id)?.has("wallet-session") || !signed.get(record.id)?.has("api-key-grant")) fail("The matching authorized browser session is required.");
-      if (record.browserKeyCreationRequestedAt) { pauseBatch("A previous browser key request has an uncertain outcome. Recover that key; do not create a replacement."); fail("The previous browser key request must be recovered first."); }
+      if (record.browserKeyCreationRequestedAt) { if (pipeline) await recoverBatch({}); else pauseBatch("A previous browser key request has an uncertain outcome. Recover that key; do not create a replacement."); fail("The previous browser key request must be recovered first."); }
+      if (method === "batchCanCreate") return { permitted: true, wallet: record.address };
       record.browserKeyCreationRequestedAt = new Date().toISOString(); await store.write(state);
       return { permitted: true, wallet: record.address };
     });
@@ -196,11 +269,36 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
   async function operator(route, body) {
     if (route === "/operator/state") return safeState();
     if (route === "/operator/connection") return { token: bridgeToken, port };
+    if (route === "/operator/pipeline/start") return exclusive(async () => {
+      if (body.confirmAuthorized !== true || body.oneWalletPerDistinctXUser !== true || body.keyTermsVersion !== KEY_TERMS_VERSION || body.legalTermsVersion !== TERMS_VERSION
+        || !Number.isInteger(body.target) || body.target < 1 || body.target > 200) fail("Exact distinct-user pipeline scope and reviewed terms are required.");
+      if (batch.running || state.wallets.length > body.target || state.wallets.some(wallet => wallet.xUserId || wallet.assignedTo || wallet.ownerId
+        || !["planned", "wallet_ready", "key_captured"].includes(wallet.status))) fail("Pipeline inventory scope does not match.");
+      if (body.publish !== false && typeof publishReserve !== "function") fail("Production reserve import is not configured.");
+      // Journal every identity before creating anything. Each random group is
+      // at most 20 names, within CDP's account-name limits.
+      while (state.wallets.length < body.target) {
+        const group = randomUUID().replaceAll("-", "").slice(0, 16), count = Math.min(20, body.target - state.wallets.length);
+        for (let i = 1; i <= count; i++) state.wallets.push({ id: randomUUID(), name: reserveAccountName(group, i), status: "planned", createdAt: new Date().toISOString() });
+      }
+      const existing = state.wallets.filter(wallet => wallet.address).map(wallet => wallet.address.toLowerCase());
+      if (new Set(existing).size !== existing.length) fail("Duplicate reserve identities.");
+      pipeline = true; publish = body.publish !== false; retryAttempt = state.pipelineCooldown?.attempt ?? 0;
+      batchIds = new Set(state.wallets.map(wallet => wallet.id));
+      state.batchAuthorization = { keyTermsVersion: KEY_TERMS_VERSION, legalTermsVersion: TERMS_VERSION, oneWalletPerDistinctXUser: true, targetTotal: body.target, authorizedAt: new Date().toISOString() };
+      state.termsAuthorization = { version: TERMS_VERSION, authorizedAt: new Date().toISOString(), scope: "Pons API reserve enrollment" };
+      await store.write(state); active = false; clearSigning();
+      const retryAt = state.pipelineCooldown?.retryAt;
+      batch = retryAt && retryAt > Date.now() ? { running: true, phase: "cooldown", retryAt, reason: "Honoring the saved same-wallet cooldown." } : { running: true, phase: "preparing", reason: null };
+      scheduleAdvance(retryAt && retryAt > Date.now() ? Math.min(retryAt - Date.now(), 2_147_000_000) : batchDelayMs, batch.phase === "cooldown");
+      return safeState();
+    });
     if (route === "/operator/batch/start") return exclusive(async () => {
       if (body.confirmAuthorized !== true || body.target !== 200 || body.oneWalletPerDistinctXUser !== true || body.keyTermsVersion !== KEY_TERMS_VERSION || body.legalTermsVersion !== TERMS_VERSION) fail("Exact distinct-user batch authorization is required.");
       if (batch.running || state.wallets.length !== 200 || new Set(state.wallets.map(wallet => wallet.address?.toLowerCase())).size !== 200
         || state.wallets.some(wallet => !wallet.address || !["wallet_ready", "key_captured"].includes(wallet.status) || wallet.xUserId || wallet.assignedTo || wallet.ownerId)) fail("The 200-wallet unassigned batch scope does not match.");
       batchIds = new Set(state.wallets.map(wallet => wallet.id));
+      pipeline = false; publish = false; retryAttempt = 0;
       state.batchAuthorization = { keyTermsVersion: KEY_TERMS_VERSION, legalTermsVersion: TERMS_VERSION, oneWalletPerDistinctXUser: true, targetTotal: 200, authorizedAt: new Date().toISOString() };
       await store.write(state); active = false; clearSigning(); batch = { running: true, phase: "preparing", reason: null }; scheduleAdvance();
       return safeState();
@@ -223,15 +321,17 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
       active = false; if (batch.running) pauseBatch("Operator stopped browser enrollment."); clearSigning(); return safeState();
     }
     if (route === "/operator/create") return exclusive(async () => {
+      if (batch.running) fail("Stop the active pipeline before changing its wallet scope.");
       validateCount(body.count);
       if (state.wallets.some(wallet => wallet.status === "planned")) fail("Resume the saved wallet-creation plan before creating another batch.");
-      const batch = randomUUID().replaceAll("-", "").slice(0, 16);
-      for (let i = 0; i < body.count; i++) state.wallets.push({ id: randomUUID(), name: reserveAccountName(batch, i + 1), status: "planned", createdAt: new Date().toISOString() });
+      const group = randomUUID().replaceAll("-", "").slice(0, 16);
+      for (let i = 0; i < body.count; i++) state.wallets.push({ id: randomUUID(), name: reserveAccountName(group, i + 1), status: "planned", createdAt: new Date().toISOString() });
       await store.write(state); // Save deterministic identities before any CDP write.
       await provision(); return safeState();
     });
-    if (route === "/operator/resume") return exclusive(async () => { await provision(); return safeState(); });
+    if (route === "/operator/resume") return exclusive(async () => { if (batch.running) fail("The pipeline already manages its saved creation plan."); await provision(); return safeState(); });
     if (route === "/operator/select") return exclusive(async () => {
+      if (batch.running) fail("Stop the active pipeline before selecting another reserve.");
       const wallet = state.wallets.find(item => item.id === body.id && item.status === "wallet_ready");
       if (!wallet) fail("Choose an unassigned wallet that has not already captured a key.");
       state.selectedId = wallet.id; await store.write(state);
@@ -245,6 +345,7 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
     let client;
     try { client = await cdp(); } catch { fail("Could not verify Pons's CDP project. No reserve wallets were created.", 502); }
     for (const record of state.wallets.filter(item => item.status === "planned")) {
+      if (pipeline && (!batch.running || stopped)) return;
       let account;
       if (!CDP_ACCOUNT_NAME.test(record.name)) {
         if (!/^ponsbot-api-reserve-[a-f0-9]{16}-(?:[1-9]|1[0-9]|20)$/.test(record.name)) fail("Invalid reserve account name. Stop and review the saved plan.");
@@ -299,5 +400,7 @@ export async function startEnrollmentServer({ store, cdp, port = PORT, operatorT
   });
   server.requestTimeout = 90_000; server.headersTimeout = 10_000; server.maxConnections = 20;
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(port, "127.0.0.1", resolve); });
-  return { server, url: `${origin}/#${operatorToken}`, close: async () => { stopped = true; active = false; if (advanceTimer) clearTimeout(advanceTimer); clearSigning(); await new Promise(resolve => server.close(resolve)); await store.close(); } };
+  return { server, url: `${origin}/#${operatorToken}`,
+    startPipeline: ({ target, publish = true }) => operator("/operator/pipeline/start", { target, publish, confirmAuthorized: true, oneWalletPerDistinctXUser: true, legalTermsVersion: TERMS_VERSION, keyTermsVersion: KEY_TERMS_VERSION }),
+    close: async () => { stopped = true; active = false; if (advanceTimer) clearTimeout(advanceTimer); clearSigning(); await new Promise(resolve => server.close(resolve)); await store.close(); } };
 }

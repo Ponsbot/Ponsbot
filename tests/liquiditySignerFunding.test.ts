@@ -9,18 +9,19 @@ import { liquiditySqrtTick, liquidityBands } from "../lib/liquidity-math";
 const token: Address = "0xb1e9b822b81bbbdab375f7f4d86e44fa04d12b07";
 const owner: Address = LIQUIDITY_TEST_WALLET;
 const mock = vi.hoisted(() => ({
-  readContract: vi.fn(), getBlock: vi.fn(), getBlockNumber: vi.fn(), getChainId: vi.fn(), getBalance: vi.fn(), estimateMaxPriorityFeePerGas: vi.fn(), simulateCalls: vi.fn(),
-  prepare: vi.fn(), purchase: vi.fn(), convert: vi.fn(), tokenValue: vi.fn(), pairPrice: vi.fn(), referencePrice: vi.fn(), inspectStatus: vi.fn(),
+  readContract: vi.fn(), getBlock: vi.fn(), getBlockNumber: vi.fn(), getChainId: vi.fn(), getBalance: vi.fn(), estimateMaxPriorityFeePerGas: vi.fn(), simulateCalls: vi.fn(), call: vi.fn(),
+  prepare: vi.fn(), purchase: vi.fn(), convert: vi.fn(), tokenValue: vi.fn(), pairPrice: vi.fn(), referencePrice: vi.fn(), inspectStatus: vi.fn(), ponsReference: vi.fn(),
 }));
 vi.mock("../lib/liquidity-markets", () => ({ liquidityRpc: () => mock, liquidityReferencePrice: (...args: unknown[]) => mock.referencePrice(...args) }));
 vi.mock("../lib/wallet-signer/pricing", () => ({ ethUsdPrice: async () => 2000 }));
 vi.mock("../lib/token-market-cap", () => ({ quoteDetails: (...args: unknown[]) => mock.pairPrice(...args) }));
+vi.mock("../lib/liquidity-pons-reference", () => ({ readPonsLiquidityReference: (...args: unknown[]) => mock.ponsReference(...args) }));
 vi.mock("../lib/wallet-signer/service", () => ({
   prepareSigned: (...args: unknown[]) => mock.prepare(...args), tokenValueAtBlock: (...args: unknown[]) => mock.tokenValue(...args),
   quoteLiquidityPurchase: (...args: unknown[]) => mock.purchase(...args), quoteLiquidityUsdgToEth: (...args: unknown[]) => mock.convert(...args),
 }));
 vi.mock("../lib/wallet-signer/liquidity-status", () => ({ inspectLiquidityPosition: (...args: unknown[]) => mock.inspectStatus(...args) }));
-import { assessLiquidityFunding, liquidityPriceConsensus, liquidityPriceConsensusBySource, liquidityWithdrawalMinimum, prepareLiquidityStep, prepareLiquidityEnvelope, signLiquidityEnvelope, quoteLiquidity } from "../lib/wallet-signer/liquidity";
+import { assessLiquidityFunding, liquidityPriceConsensus, liquidityPriceConsensusBySource, liquidityWithdrawalMinimum, prepareLiquidityStep, prepareLiquidityEnvelope, signLiquidityEnvelope, quoteLiquidity, refreshLiquidityOpen } from "../lib/wallet-signer/liquidity";
 let heldToken: bigint, heldUsdg: bigint, eth: bigint;
 describe("new-pool price consensus", () => {
   it("uses the median of agreeing independent prices", () => expect(liquidityPriceConsensus([1, 1.05, 1.1])).toBe(1.05));
@@ -86,14 +87,68 @@ beforeEach(() => {
   mock.tokenValue.mockResolvedValue({ usdValue: .001 });
   mock.pairPrice.mockResolvedValue({ usd: .001 });
   mock.referencePrice.mockResolvedValue(.001);
+  mock.ponsReference.mockResolvedValue(null);
   mock.purchase.mockImplementation(async (_owner: Address, asset: Address, minimum: bigint) => {
     const value = asset === A.usdg ? minimum * 10n ** 12n / 2000n + 1n : minimum / 2_000_000n + 1n;
     return { nativeInput: value, calls: [{ to: A.manager, data: "0xb0", value: value.toString(), purpose: "funding_buy" }] };
   });
   mock.simulateCalls.mockImplementation(async ({ calls }: { calls: unknown[] }) => ({ results: calls.map(() => ({ status: "success", gasUsed: 100_000n })) }));
+  mock.call.mockResolvedValue({ data: "0x" });
   mock.inspectStatus.mockRejectedValue(new Error("advisory unavailable"));
 });
 describe("liquidity signer funding integration (mocked RPC, no wallet calls)", () => {
+  async function smallFundedOpen() {
+    const input = request(); input.draft.fields.amount = "0.10";
+    heldToken = parseEther("10000"); eth = parseEther("0.0003265346");
+    const original = mock.readContract.getMockImplementation()!;
+    mock.readContract.mockImplementation(async (arg: { functionName: string }) => {
+      if (arg.functionName === "allowance") return 2n ** 255n;
+      if (arg.functionName === "getSlot0") return [liquiditySqrtTick(Math.floor(Math.log(2_000_000) / Math.log(1.0001))), 0, 0, 3000];
+      return original(arg);
+    });
+    const plan = await quoteLiquidity(input);
+    expect(plan.calls.map(call => call.purpose)).toEqual(["open"]);
+    return { input, plan };
+  }
+  it("refreshes a fully funded open below the obsolete 0.002 ETH reserve without repeating buys", async () => {
+    const { input, plan } = await smallFundedOpen();
+    mock.purchase.mockClear();
+    const refreshed = await refreshLiquidityOpen({ ownerXUserId: input.ownerXUserId, walletRef: owner, expectedFrom: owner,
+      plan, step: 0, confirmedTransactions: [] });
+    expect(refreshed.calls.map(call => call.purpose)).toEqual(["open"]);
+    expect(refreshed.expectedFillBps).toBeGreaterThanOrEqual(9500);
+    expect(mock.purchase).not.toHaveBeenCalled(); expect(mock.prepare).not.toHaveBeenCalled();
+    expect(mock.call).toHaveBeenCalledTimes(1);
+  });
+  it("refuses the final open if the real wallet cannot afford simulated gas", async () => {
+    const { input, plan } = await smallFundedOpen(); eth = parseEther("0.0001");
+    mock.purchase.mockClear();
+    await expect(refreshLiquidityOpen({ ownerXUserId: input.ownerXUserId, walletRef: owner, expectedFrom: owner,
+      plan, step: 0, confirmedTransactions: [] })).rejects.toThrow("LP_INSUFFICIENT_GAS");
+    expect(mock.purchase).not.toHaveBeenCalled(); expect(mock.call).not.toHaveBeenCalled();
+  });
+  it("keeps exactly one total 10% gas margin when resizing the final native deposit", async () => {
+    const { input } = await smallFundedOpen();
+    input.draft.fields.amount = "100"; heldToken = parseEther("1000000"); eth = parseEther("1");
+    const plan = await quoteLiquidity(input); eth = BigInt(plan.calls[0].value) + parseEther("0.00001");
+    mock.purchase.mockClear(); mock.simulateCalls.mockClear();
+    const refreshed = await refreshLiquidityOpen({ ownerXUserId: input.ownerXUserId, walletRef: owner, expectedFrom: owner,
+      plan, step: 0, confirmedTransactions: [] });
+    expect(BigInt(refreshed.calls[0].value) + parseEther("0.00011")).toBeLessThanOrEqual(eth);
+    expect(BigInt(refreshed.calls[0].value)).toBeLessThan(BigInt(plan.calls[0].value));
+    expect(refreshed.expectedFillBps).toBeGreaterThanOrEqual(9500);
+    expect(mock.simulateCalls).toHaveBeenCalledTimes(2); expect(mock.purchase).not.toHaveBeenCalled();
+    expect(refreshed.calls).toHaveLength(1);
+  });
+  it("initializes a secondary pool from an authenticated portal price before Gecko indexing", async () => {
+    mock.ponsReference.mockResolvedValue({ source: "pons_v3", tokenPriceUsd: .001, marketCapUsd: 1e6, nativePoolPaysLpFees: false });
+    mock.referencePrice.mockRejectedValue(new Error("not indexed"));
+    mock.tokenValue.mockRejectedValue(new Error("no external source"));
+    const plan = await quoteLiquidity(request());
+    expect(plan.calls.map(call => call.purpose)).toContain("initialize");
+    expect(plan.calls.at(-1)?.to).toBe(A.manager);
+    expect(mock.referencePrice).not.toHaveBeenCalled(); expect(mock.tokenValue).not.toHaveBeenCalled();
+  });
   it("uses combined ETH, USDG and held position-token value for the conservative budget gate", () => {
     expect(assessLiquidityFunding({ requiredUsd: 100, ethUsd: 20, usdgUsd: 30, positionAssetUsd: 49.99 }).sufficient).toBe(false);
     expect(assessLiquidityFunding({ requiredUsd: 100, ethUsd: 20, usdgUsd: 30, positionAssetUsd: 50 }).sufficient).toBe(true);
