@@ -50,6 +50,10 @@ own dimension checks, moderation, re-encoding and pinning.
 The immutable serialized body/image is stored privately in Convex storage. Its
 SHA-256 is checked before submission. A fixed owner/request-scoped idempotency key
 protects a lost response. Once a remote ID is known, only that ID is polled.
+The idempotency header is a domain-separated SHA-256 hex digest (64 ASCII
+characters, Pons's maximum); no prefix is appended outside the digest. Retries
+reuse it unchanged. Owner/request identities are distinct and payload changes
+cannot generate a replacement launch under a different attempt key.
 Terminal failures and expiry are never automatically POSTed again: Pons can create
 a new launch when a failed/expired idempotency key is reused.
 

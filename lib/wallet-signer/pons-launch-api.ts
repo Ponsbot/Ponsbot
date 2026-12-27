@@ -33,7 +33,14 @@ export async function validateApiReserve(input: unknown) {
   if(!response.ok||value?.wallet?.toLowerCase()!==record.address.toLowerCase())throw new Error("PONS_API_RESERVE_VERIFICATION_FAILED");
   return {verified:true,keyFingerprint:createHash("sha256").update(apiKey).digest("hex")};
 }
-type Remote = { id?: string; status?: string; token?: string; pool_id?: string; tx_hash?: string; block?: number; logo?: string; version?: string; poll_after_ms?: number; error?: {code?: string; retry_after?: number} };
+type Remote = { id?: string; status?: string; token?: string; pool_id?: string; tx_hash?: string; block?: number; logo?: string; version?: string; poll_after_ms?: number; error?: {code?: string; message?: string; retry_after?: number} };
+
+// Pons accepts 1–64 ASCII letters/digits/-/_. A full hex digest is exactly 64;
+// adding a provider prefix to it exceeds the limit. Keep the namespace inside
+// the hash, and never include mutable payload fields or an attempt counter.
+export function ponsApiIdempotencyKey(ownerReference: string, requestId: string) {
+  return createHash("sha256").update(`ponsbot:launch-api:v1\0${ownerReference}\0${requestId}`).digest("hex");
+}
 
 async function binding(input: { ownerReference: string; walletRef: string }) {
   const record = await ponsApiOwnerBinding(input.ownerReference);
@@ -100,17 +107,23 @@ export async function advanceApiLaunch(input: unknown): Promise<ApiAdvanceResult
   const payload = payloadSchema.parse(JSON.parse(job.payloadJson));
   if (job.remoteId && !/^lch_[A-Za-z0-9_-]{1,120}$/.test(job.remoteId)) throw new Error("PONS_API_INVALID_JOB");
   const apiKey = decryptPonsApiKey(record.encryptedApiKey, record.address, process.env.WALLET_SIGNER_IDEMPOTENCY_SECRET || "");
+  const idempotencyKey = ponsApiIdempotencyKey(request.ownerReference, request.requestId);
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(idempotencyKey)) throw new Error("PONS_API_INVALID_IDEMPOTENCY_KEY");
   let response: Response;
   try {
     response = await fetch(`https://launchapi.ponsfamily.com/v1/launches${job.remoteId ? `/${job.remoteId}` : ""}`, {
       method: job.remoteId ? "GET" : "POST", redirect: "error", signal: AbortSignal.timeout(45_000),
       headers: {authorization:`Bearer ${apiKey}`,accept:"application/json","user-agent":"PonsBot/LaunchAPI-1.0",
-        ...(!job.remoteId ? {"content-type":"application/json","idempotency-key":`ponsbot-${createHash("sha256").update(`${request.ownerReference}:${request.requestId}`).digest("hex")}`} : {})},
+        ...(!job.remoteId ? {"content-type":"application/json","idempotency-key":idempotencyKey} : {})},
       ...(!job.remoteId ? {body:job.payloadJson} : {}),
     });
   } catch { return {state:"pending",code:"NETWORK",waitMs:15_000}; }
   const remote = await response.json().catch(() => null) as Remote | null;
-  const code = remote?.error?.code?.replace(/[^a-z_]/g, "").slice(0,60);
+  const upstreamCode = remote?.error?.code?.replace(/[^a-z_]/g, "").slice(0,60);
+  // A transport/header defect is ours to investigate, not a reason to ask the
+  // user to rename their token. Never copy raw upstream messages into replies.
+  const code = upstreamCode === "invalid_params" && typeof remote?.error?.message === "string"
+    && /\bidempotency[ -]key\b/i.test(remote.error.message) ? "internal_request_invalid" : upstreamCode;
   if (!response.ok) return {state:job.remoteId ? "pending" : "failed",code:code || "unavailable",waitMs:Math.min(3600_000,Math.max(5000,(Number(remote?.error?.retry_after)||15)*1000))};
   if (!remote?.id || !/^lch_[A-Za-z0-9_-]{1,120}$/.test(remote.id) || (job.remoteId && remote.id !== job.remoteId)) return {state:"pending",code:"RESPONSE_UNVERIFIED",waitMs:30_000};
   if (remote.status === "confirmed") {

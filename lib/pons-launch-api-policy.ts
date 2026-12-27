@@ -17,6 +17,7 @@ export function ponsApiFailureMessage(code: string) {
   switch (code) {
     case "pair_not_approved": return "⚠️ Pons doesn’t currently support that pairing asset. Reply with a different pairing asset to continue your launch.";
     case "invalid_params": return "⚠️ Pons couldn't accept those launch details. Use a name of up to 32 letters, digits or single spaces, a ticker of up to 10 letters or digits, and an attached image, then reply with your corrected launch request.";
+    case "internal_request_invalid": return "⚠️ The free-launch request couldn't be prepared correctly. No token was launched. Please try again shortly.";
     case "name_blocked": return "⚠️ Pons couldn't accept that name or ticker. Reply with a different name and ticker to continue.";
     case "unsupported_image": case "image_too_large": case "moderation_rejected": return "⚠️ Pons couldn't accept that image. Attach a different PNG, JPEG or WebP under 5 MB, then reply with your launch request.";
     case "daily_limit_reached": return "⏰ Your wallet's free-launch allowance is used for today. It resets at 00:00 UTC. Please make a new launch post after it resets.";

@@ -8,7 +8,7 @@ const m=vi.hoisted(()=>({binding:vi.fn(),job:vi.fn(),rpc:{} as Record<string,unk
 vi.mock("../lib/wallet-signer/owner-binding",()=>({ponsApiOwnerBinding:m.binding}));
 vi.mock("convex/browser",()=>({ConvexHttpClient:class{action=m.job;}}));
 vi.mock("../lib/wallet-signer/service",()=>({creatorBurnSignerContext:()=>({client:m.rpc})}));
-import {advanceApiLaunch,prepareApiLaunch} from "../lib/wallet-signer/pons-launch-api";
+import {advanceApiLaunch,prepareApiLaunch,ponsApiIdempotencyKey} from "../lib/wallet-signer/pons-launch-api";
 const address=(n:number)=>`0x${String(n).padStart(40,"0")}` as Address;
 const owner=address(1),token=address(2),sender=address(3),hook=address(4),tx=`0x${"a".repeat(64)}`;
 const secret="synthetic-encryption-key-for-test".repeat(2);
@@ -22,6 +22,15 @@ beforeEach(()=>{
 });
 afterEach(()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();});
 describe("Pons API durable client",()=>{
+ it("uses a stable provider-valid 64-character key with owner/request separation",()=>{
+  for(const id of ["x:123:launch","operator:pons-api-smoke:20261227","a".repeat(180),"日本語:"]){
+   const value=ponsApiIdempotencyKey("x:123",id);
+   expect(value).toMatch(/^[a-f0-9]{64}$/);
+   expect(value).toBe(ponsApiIdempotencyKey("x:123",id));
+   expect(value).not.toBe(ponsApiIdempotencyKey("x:456",id));
+   expect(value).not.toBe(ponsApiIdempotencyKey("x:123",id+"next"));
+  }
+ });
  it("replays the identical payload/idempotency key after a lost response",async()=>{
   vi.mocked(fetch).mockRejectedValueOnce(new Error("timeout"));
   expect(await advanceApiLaunch(request)).toMatchObject({state:"pending",code:"NETWORK"});
@@ -29,6 +38,18 @@ describe("Pons API durable client",()=>{
   const calls=vi.mocked(fetch).mock.calls;
   expect(calls[0][1]?.body).toBe(calls[1][1]?.body);
   expect(new Headers(calls[0][1]?.headers).get("idempotency-key")).toBe(new Headers(calls[1][1]?.headers).get("idempotency-key"));
+  expect(new Headers(calls[0][1]?.headers).get("idempotency-key")).toMatch(/^[a-f0-9]{64}$/);
+ });
+ it("treats a rejected internal header as an internal error, not bad token details",async()=>{
+  vi.mocked(fetch).mockResolvedValue(new Response(JSON.stringify({error:{code:"invalid_params",message:"Idempotency-Key must be 1 to 64 letters, digits, - or _"}}),{status:400}));
+  const result=await advanceApiLaunch(request);
+  expect(result).toMatchObject({state:"failed",code:"internal_request_invalid"});
+  expect(JSON.stringify(result)).not.toContain("Idempotency-Key must");
+  expect(fetch).toHaveBeenCalledTimes(1);
+ });
+ it("never adds a launch idempotency header to a saved-job poll",async()=>{
+  m.job.mockResolvedValue(job("lch_original"));await advanceApiLaunch(request);
+  expect(new Headers(vi.mocked(fetch).mock.calls[0][1]?.headers).has("idempotency-key")).toBe(false);
  });
  it("polls the saved remote job and never sends another POST",async()=>{
   m.job.mockResolvedValue(job("lch_original"));await advanceApiLaunch(request);
