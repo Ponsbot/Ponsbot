@@ -4,6 +4,7 @@ import { BotYard } from "./BotYard";
 import { MyBotLink } from "./MyBotLink";
 import type { BotYardBot } from "@/lib/trading-agents/yard-view";
 import { emptyZoneCounts, type YardZone, type ZoneCounts } from "@/lib/trading-agents/yard-zones";
+import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_VIEW_REFRESH_MS } from "@/lib/trading-agents/cadence";
 
 export function LiveBotYard() {
   const [zone, setZone] = useState<YardZone>("center"), [counts, setCounts] = useState(emptyZoneCounts);
@@ -32,7 +33,7 @@ export function LiveBotYard() {
       finally { busy = false; }
     }
     void refresh();
-    const timer = setInterval(() => void refresh(), 30_000);
+    const timer = setInterval(() => void refresh(), BOT_YARD_VIEW_REFRESH_MS);
     const visible = () => void refresh(); document.addEventListener("visibilitychange", visible);
     return () => { active = false; controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", visible); };
   }, [selected, cursor, zone]);
@@ -55,7 +56,7 @@ export function LiveBotYard() {
       finally { busy = false; }
     }
     void refreshPositions();
-    const timer = setInterval(() => void refreshPositions(), 10000);
+    const timer = setInterval(() => void refreshPositions(), BOT_YARD_POSITION_SYNC_MS);
     document.addEventListener("visibilitychange", refreshPositions);
     return () => { controller.abort(); clearInterval(timer); document.removeEventListener("visibilitychange", refreshPositions); };
   }, [positionIds]);

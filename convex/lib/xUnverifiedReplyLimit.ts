@@ -1,6 +1,6 @@
 import type { MutationCtx } from "../_generated/server";
 import type { Doc } from "../_generated/dataModel";
-import { guidedHelpOperationFromCommandKind, isGuidedHelpCompletion, GUIDED_HELP_TTL_MS } from "../../lib/guided-help-workflow";
+import { guidedHelpOperationFromCommandKind, isGuidedHelpCompletion, withGuidedHelpCompletion, GUIDED_HELP_TTL_MS } from "../../lib/guided-help-workflow";
 import { isGasResumePrompt } from "../../lib/x-temporary-reply-policy";
 
 export const UNVERIFIED_REPLY_LIMIT = 10;
@@ -52,8 +52,19 @@ async function continuationExpiry(ctx: MutationCtx, interaction: Doc<"xReplyInte
 
 export async function reserveUnverifiedReply(ctx: MutationCtx, xUserId: string, interaction: Doc<"xReplyInteractions">, text: string, kind: string) {
   const { day, row, count } = await unverifiedReplyDay(ctx, xUserId);
-  if (count >= UNVERIFIED_REPLY_LIMIT && !await admitUnverifiedContinuation(ctx, interaction))
-    return { allowed: false, warning: false };
+  if (count >= UNVERIFIED_REPLY_LIMIT && !await admitUnverifiedContinuation(ctx, interaction)) {
+    // A launch accepted before the daily budget filled can finish much later.
+    // Prove the confirmed API transaction, not the text/emoji, before allowing
+    // this final receipt. This cannot admit another command or a help prompt.
+    const requests=kind==="guided_execution"?await ctx.db.query("walletRequests").withIndex("by_source_post_id",q=>q.eq("sourcePostId",interaction.postId)).collect():[];
+    let confirmed=false;
+    for(const request of requests.filter(r=>r.ownerXUserId===xUserId && r.kind==="launch" && r.status==="confirmed" && r.finalMessage
+      && (r.finalMessage===text || withGuidedHelpCompletion(r.finalMessage)===text) && r.transactionHash)){
+      const txn=await ctx.db.query("walletTransactions").withIndex("by_request_id",q=>q.eq("requestId",request.requestId)).unique();
+      if(txn?.callKind==="pons_api_launch" && txn.status==="confirmed" && txn.transactionHash===request.transactionHash){confirmed=true;break;}
+    }
+    if(!confirmed)return { allowed: false, warning: false };
+  }
   const until = await continuationExpiry(ctx, interaction, text, kind);
   const continuation = until ? {
     continuationPostId: interaction.postId, continuationUntil: until,

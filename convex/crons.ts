@@ -1,14 +1,15 @@
 import { cronJobs, makeFunctionReference } from "convex/server";
 import { internal } from "./_generated/api";
 import { backgroundInterval } from "../lib/background-cadence";
+import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_WORKER_TICK_MS, BOT_PNL_TICK_MS } from "../lib/trading-agents/cadence";
 
 const background = (minutes: number) => ({ seconds: backgroundInterval(minutes * 60) });
 
 const crons = cronJobs();
-crons.interval("save canonical bot yard positions", { seconds: 10 }, makeFunctionReference<"mutation">("tradingAgentPositions:tick"));
-crons.interval("reconcile bot trading pnl", background(1), makeFunctionReference<"action">("tradingAgentPnl:tick"));
+crons.interval("save canonical bot yard positions", { seconds: BOT_YARD_POSITION_SYNC_MS / 1000 }, makeFunctionReference<"mutation">("tradingAgentPositions:tick"));
+crons.interval("reconcile bot trading pnl", { seconds: BOT_PNL_TICK_MS / 1000 }, makeFunctionReference<"action">("tradingAgentPnl:tick"));
 // No provider calls or worker starts until both scheduler and paper flags are enabled.
-crons.interval("run staged bot yard workers", { minutes: 1 }, makeFunctionReference<"action">("tradingAgentRuntime:tick"));
+crons.interval("run staged bot yard workers", { seconds: BOT_YARD_WORKER_TICK_MS / 1000 }, makeFunctionReference<"action">("tradingAgentRuntime:tick"));
 crons.interval("recover poll snapshots and close voting", { minutes: 1 }, internal.polls.recover);
 crons.interval("remove expired voting sign-ins", { minutes: 30 }, internal.pollWalletAuth.cleanup);
 
@@ -16,6 +17,7 @@ crons.interval("remove expired voting sign-ins", { minutes: 30 }, internal.pollW
 crons.interval("poll direct X mentions", { minutes: 1 }, internal.xReplies.pollMentions);
 crons.interval("recover queued X publications", { minutes: 1 }, internal.xReplyQueue.kick);
 crons.interval("recover interrupted X interactions", { minutes: 5 }, internal.xReplies.recoverStaleInteractions);
+crons.interval("recover Pons API launch jobs", { minutes: 1 }, internal.ponsApiLaunches.recover);
 crons.interval("recover Telegram wallet result delivery", { minutes: 1 }, internal.telegramDeliveries.recover);
 crons.interval("monitor recent token graduations", background(1), internal.graduationAnnouncements.monitorGraduations);
 crons.interval("maintain registry migrations", { hours: 1 }, internal.registry.ensureInitialized);

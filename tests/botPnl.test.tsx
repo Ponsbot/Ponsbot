@@ -3,13 +3,14 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { applyPnlFill, initialPnlState, loadPnlState, markUnrealized, pnlDisplay, tracedNativeDelta } from "../lib/trading-agents/pnl";
 import { BotPnl } from "../components/BotPnl";
+import { BOT_PNL_REFERENCE_MAX_AGE_MS } from "../lib/trading-agents/cadence";
 vi.stubGlobal("React",React);
 const token="0x1111111111111111111111111111111111111111", now=200000000;
 it("keeps a recent verified PNL visible during refresh but not indefinitely",()=>{
   const pnl={dayUsd:1,lifetimeUsd:2,at:Date.now()-60000,pending:true};
   expect(renderToStaticMarkup(<BotPnl pnl={pnl}/>)).toContain("+$2.00");
   expect(renderToStaticMarkup(<BotPnl pnl={pnl}/>)).toContain("last verified valuation");
-  expect(renderToStaticMarkup(<BotPnl pnl={{...pnl,at:Date.now()-1000000}}/>)).not.toContain("+$2.00");
+  expect(renderToStaticMarkup(<BotPnl pnl={{...pnl,at:Date.now()-BOT_PNL_REFERENCE_MAX_AGE_MS-1}}/>)).not.toContain("+$2.00");
 });
 describe("realized bot trading P&L",()=>{
   it("never values incoming tokens as profit, including gifts of an already purchased token",()=>{

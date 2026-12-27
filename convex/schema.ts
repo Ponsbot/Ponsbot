@@ -174,6 +174,7 @@ export default defineSchema({
   }).index("by_key", ["key"]),
 
   cryptoWallets: defineTable({
+    ponsApiReserveId: v.optional(v.id("ponsApiWalletReserves")),
     ownerXUserId: v.string(),
     xUsername: v.optional(v.string()),
     address: v.string(),
@@ -188,6 +189,26 @@ export default defineSchema({
     .index("by_owner_x_user_id", ["ownerXUserId"])
     .index("by_address", ["address"])
     .index("by_normalized_address", ["normalizedAddress"]),
+
+  ponsApiWalletReserves: defineTable({
+    address: v.string(), accountName: v.string(), encryptedApiKey: v.string(), keyFingerprint: v.string(),
+    status: v.union(v.literal("ready"), v.literal("assigned"), v.literal("disabled")),
+    ownerXUserId: v.optional(v.string()), assignedAt: v.optional(v.number()),
+    apiVerifiedAt: v.number(), createdAt: v.number(),
+  }).index("by_address", ["address"]).index("by_account", ["accountName"])
+    .index("by_status", ["status"]).index("by_owner", ["ownerXUserId"]),
+
+  ponsApiLaunches: defineTable({
+    requestId: v.string(), ownerXUserId: v.string(), walletId: v.id("cryptoWallets"),
+    payloadStorageId: v.id("_storage"), payloadHash: v.string(),
+    status: v.union(v.literal("prepared"), v.literal("pending"), v.literal("confirmed"), v.literal("failed"), v.literal("review")),
+    remoteId: v.optional(v.string()), resultJson: v.optional(v.string()), errorCode: v.optional(v.string()),
+    leaseUntil: v.optional(v.number()), nextCheckAt: v.number(), checks: v.number(),
+    finalizedAt: v.optional(v.number()),
+    createdAt: v.number(), updatedAt: v.number(),
+  }).index("by_request", ["requestId"]).index("by_status_next", ["status", "nextCheckAt"])
+    .index("by_wallet_status", ["walletId", "status"])
+    .index("by_status_finalized", ["status", "finalizedAt", "nextCheckAt"]),
 
   freeLaunchCampaigns: defineTable({
     key: v.string(),
@@ -806,6 +827,7 @@ export default defineSchema({
     .index("by_status_created_at", ["status", "createdAt"]),
 
   tokenLaunches: defineTable({
+    launchViaApi: v.optional(v.boolean()),
     protocolVersion: v.optional(v.union(v.literal(2), v.literal(3))),
     factoryAddress: v.optional(v.string()),
     poolId: v.optional(v.string()),

@@ -139,7 +139,7 @@ describe("guided X launch workflow", () => {
       expect(state.phase).toBe("pair");
       const result = prompt(advanceGuidedLaunch(state, question));
       expect(result.state).toEqual(state);
-      expect(result.message).toContain("Supported Pons V2 pairing assets are");
+    expect(result.message).toContain("Supported Pons pairing assets are");
       expect(result.message).toContain("ETH");
       expect(result.message).toContain(guidedLaunchPrompt("pair"));
       expect(result.message).not.toMatch(/\bETH, ETH\b/);

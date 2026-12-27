@@ -1,4 +1,5 @@
-import { feeEnv, currentFeeVersion } from "./pons-fee-stack";
+import { feeEnv, currentFeeVersion, withPonsFeeVersion } from "./pons-fee-stack";
+import { ponsApiOwnerBinding } from "./owner-binding";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { PONS_V3_FACTORY, isPonsV3Factory, ponsV3FactoryAbi, ponsPoolId, ponsV3LaunchValue, ponsV3OpeningMinimum } from "../pons-v3";
@@ -19,6 +20,9 @@ import { balanceWithUsd } from "../balance-display";
 import { indexedNativeV4Pools, type IndexedV4PoolKey } from "../indexed-v4-routes";
 import { PONS_PAIR_CATALOG } from "../pair-catalog";
 import { AUTOMATED_FEE_PAIR_ROUTES } from "../automated-fee-pair-routes";
+import { ponsUsdgBridgeRoute, quotePonsUsdgBridge, PONS_BRIDGE_USDG, PONS_BRIDGE_WETH, type PonsUsdgBridgeRoute } from "../pons-usdg-bridge-routes";
+import { encodePonsBridgeFunding } from "../pons-bridge-funding";
+import { LAUNCH_PAIR_FEE_ROUTE_MESSAGE } from "../launch-pair-readiness";
 import { inspectFeeAccumulation } from "./fee-accumulation";
 import { manualCreatorFeesEligible } from "../manual-creator-fee-policy";
 import { curveSweepIsEmpty } from "./legacy-fee-preflight";
@@ -40,17 +44,57 @@ export async function resolveAutomatedFeeStack(body: unknown): Promise<string|un
 }
 
 export async function ponsV3LaunchPreflight(input:unknown) {
-  const r=input as {ownerAddress?:string;pairToken?:string;launchConfigId?:string};
+  const r=input as {ownerAddress?:string;pairToken?:string;launchConfigId?:string;requireFeeRoute?:boolean};
   if(!r || !/^0x[\da-fA-F]{40}$/.test(r.ownerAddress||"") || !/^0x[\da-fA-F]{40}$/.test(r.pairToken||"") || !/^\d{1,20}$/.test(r.launchConfigId||""))throw new Error("Invalid V3 launch preflight");
-  const client=rpcClient(),pair=r.pairToken as Address;
-  const [allowed,approved,config]=await Promise.all([
-    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"canLaunch",args:[r.ownerAddress as Address]}),
-    pair===zeroAddress?true:client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"approvedPairTokens",args:[pair]}),
-    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchConfig",args:[BigInt(r.launchConfigId!)]}),
+  const snapshot = await readPonsV3LaunchState(r.ownerAddress as Address, r.pairToken as Address, BigInt(r.launchConfigId!));
+  if(r.requireFeeRoute!==undefined && typeof r.requireFeeRoute!=="boolean")throw new Error("Invalid V3 launch preflight");
+  if(r.requireFeeRoute)await withPonsFeeVersion(PONS_V3_FACTORY,async()=>{
+    try {await assertLaunchPairFeeRoute(r.pairToken as Address);}catch{throw new Error(LAUNCH_PAIR_FEE_ROUTE_MESSAGE);}
+  });
+  return {ready:true,blockNumber:snapshot.blockNumber.toString(),launchFeeWei:snapshot.fee.toString()};
+}
+
+async function assertLaunchPairFeeRoute(pair:Address) {
+  if(pair===zeroAddress)return;
+  const bridge=ponsUsdgBridgeRoute(pair);
+  if(bridge){await assertInstalledPonsBridge(bridge);return;}
+  const reviewed=AUTOMATED_FEE_PAIR_ROUTES.find(route=>route.pairAsset.toLowerCase()===pair.toLowerCase());
+  if(!reviewed)throw new Error("PONS_PAIR_FEE_ROUTE_NOT_READY");
+  const configured=await rpcClient().readContract({address:requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS"),abi:automatedFeePairedExecutorAbi,functionName:"pairRoutes",args:[pair]});
+  if(configured[0]!== (reviewed.kind==="v3"?1:2) || configured[1]!==reviewed.fee || configured[2]!==reviewed.tickSpacing || configured[3].toLowerCase()!==reviewed.hook.toLowerCase())throw new Error("PONS_PAIR_FEE_ROUTE_NOT_READY");
+}
+
+/** One confirmed block for economics, availability and pair metadata. A cached
+ * catalog or a V2 configuration must never authorize a V3 funding purchase. */
+export async function readPonsV3LaunchState(owner: Address, pair: Address, configId: bigint) {
+  const client = rpcClient();
+  if (await client.getChainId() !== ROBINHOOD_CHAIN_ID) throw new Error("RPC chain mismatch");
+  const blockNumber = await client.getBlockNumber({cacheTime:0});
+  const [allowed, approved, config, terms, fee] = await Promise.all([
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"canLaunch",args:[owner],blockNumber}),
+    pair===zeroAddress ? true : client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"approvedPairTokens",args:[pair],blockNumber}),
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchConfig",args:[configId],blockNumber}),
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"previewLaunchEconomics",args:[configId,pair],blockNumber}),
+    client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"launchFee",blockNumber}),
   ]);
-  if(!approved)throw new Error("PONS_PAIR_NOT_APPROVED");
-  if(!allowed || !config[4])throw new Error("Pons launches are currently unavailable");
-  return {ready:true};
+  if (!approved) throw new Error("PONS_PAIR_NOT_APPROVED");
+  if (!allowed || !config[4]) throw new Error("Pons launches are currently unavailable");
+  if (config[0]<=0n || !Number.isInteger(config[1]) || config[1]<0 || config[1]>=1_000_000
+    || !Number.isInteger(config[2]) || config[2]<=0 || config[2]>32767
+    || !Number.isInteger(config[3]) || Math.abs(config[3])>887272
+    || !/^0x[0-9a-f]{64}$/i.test(terms) || /^0x0{64}$/i.test(terms) || fee<0n)
+    throw new Error("PONS_V3_LAUNCH_CONFIGURATION_INVALID");
+  let supply=config[0], tick=config[3];
+  if (pair!==zeroAddress) {
+    const [economics, decimals] = await Promise.all([
+      client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"pairTokenEconomics",args:[pair],blockNumber}),
+      client.readContract({address:pair,abi:tokenAbi,functionName:"decimals",blockNumber}),
+    ]);
+    if (economics[2]<=0n || economics[0]!==decimals || !Number.isInteger(economics[1]) || Math.abs(economics[1])>887272)
+      throw new Error("PONS_V3_PAIR_ECONOMICS_INVALID");
+    supply=economics[2]; tick=economics[1];
+  }
+  return {blockNumber,config,terms,fee,supply,tick};
 }
 
 export function creatorBurnSignerContext() {
@@ -413,8 +457,16 @@ export function authorizeSigner(header: string | null) {
 }
 
 export async function provisionWallet(ownerReference: string): Promise<{ walletRef: string; address: string }> {
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(ownerReference) });
+  const account = await ownerAccount(ownerReference);
   return { walletRef: account.address, address: account.address };
+}
+
+async function ownerAccount(ownerReference: string) {
+  const binding = await ponsApiOwnerBinding(ownerReference);
+  if (!binding) return cdp().evm.getOrCreateAccount({ name: accountName(ownerReference) });
+  const account = await cdp().evm.getAccount({ name: binding.accountName });
+  if (account.address.toLowerCase() !== binding.address.toLowerCase()) throw new Error("API wallet CDP binding mismatch");
+  return account;
 }
 
 async function automatedFeeAccount(nameVariable: "AUTOMATED_FEE_QUOTE_CDP_ACCOUNT_NAME" | "AUTOMATED_FEE_KEEPER_CDP_ACCOUNT_NAME" | "AUTOMATED_FEE_ADMIN_CDP_ACCOUNT_NAME", expectedAddressVariable: "AUTOMATED_FEE_QUOTE_AUTHORIZER_ADDRESS" | "AUTOMATED_FEE_KEEPER_ADDRESS" | "AUTOMATED_FEE_ADMIN_ADDRESS") {
@@ -503,6 +555,8 @@ async function inspectAutomatedFeeVaultSnapshot(request: AutomatedFeeInspectionR
 
 async function quoteAutomatedFeePairNative(client: ReturnType<typeof rpcClient>, factory: Address,
   launch: CachedPonsLaunch, pairAsset: Address, amount: bigint) {
+  const bridge = currentFeeVersion()===3 ? ponsUsdgBridgeRoute(pairAsset) : undefined;
+  if (bridge) return quoteAutomatedFeeBridge(client, factory, launch, bridge, amount);
   const route = await client.readContract({ address: requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS"),
     abi: automatedFeePairedExecutorAbi, functionName: "pairRoutes", args: [pairAsset] });
   if (route[0] === 1) {
@@ -514,6 +568,70 @@ async function quoteAutomatedFeePairNative(client: ReturnType<typeof rpcClient>,
   if (route[0] === 2) return quoteAutomatedFeeV4(client, factory,
     { ...launch, token: pairAsset, pairToken: zeroAddress, poolFee: route[1], tickSpacing: route[2] }, pairAsset, zeroAddress, amount, route[3]);
   throw new Error("AUTOMATED_FEE_ACCUMULATION_ROUTE_UNAVAILABLE");
+}
+
+const bridgeExecutorAbi = parseAbi([
+  "function bridgeRoutes(address) view returns(uint8 kind,uint24 fee,int24 tickSpacing,address hook,bytes32 hookCodeHash)",
+  "function adapter() view returns(address)", "function feeControl() view returns(address)",
+  "function usdg() view returns(address)", "function weth() view returns(address)",
+  "function USDG_WETH_FEE() view returns(uint24)",
+  "function canonicalPonsbot() view returns(address)", "function ponsFactory() view returns(address)",
+  "function universalRouter() view returns(address)", "function v3Router() view returns(address)",
+  "function permit2() view returns(address)",
+  "function allowedExecutor(address) view returns(bool)","function allowedExecutorCodeHash(address) view returns(bytes32)",
+]);
+
+/** Only the new stack may opt into this additional, explicitly installed executor. */
+export async function assertInstalledPonsBridge(route: PonsUsdgBridgeRoute) {
+  if (currentFeeVersion()!==3) throw new Error("PONS_BRIDGE_WRONG_FEE_STACK");
+  const client=rpcClient(), executor=requiredAddress("AUTOMATED_FEE_BRIDGED_BUYBACK_EXECUTOR_ADDRESS");
+  const adapter=requiredAddress("AUTOMATED_FEE_EXECUTION_ADAPTER_ADDRESS");
+  const expected={adapter,feeControl:requiredAddress("AUTOMATED_FEE_CONTROL_ADDRESS"),usdg:PONS_BRIDGE_USDG,weth:PONS_BRIDGE_WETH,
+    canonicalPonsbot:requiredAddress("PONSBOT_TOKEN_ADDRESS"),ponsFactory:requiredAddress("PONS_V2_FACTORY_ADDRESS"),
+    universalRouter:requiredAddress("PONS_V4_UNIVERSAL_ROUTER_ADDRESS"),v3Router:requiredAddress("AUTOMATED_FEE_V3_ROUTER_ADDRESS"),permit2:requiredAddress("PONS_PERMIT2_ADDRESS")};
+  const [code,allowed,hash,configured,fee,identities]=await Promise.all([
+    client.getCode({address:executor}),
+    client.readContract({address:adapter,abi:bridgeExecutorAbi,functionName:"allowedExecutor",args:[executor]}),
+    client.readContract({address:adapter,abi:bridgeExecutorAbi,functionName:"allowedExecutorCodeHash",args:[executor]}),
+    client.readContract({address:executor,abi:bridgeExecutorAbi,functionName:"bridgeRoutes",args:[route.asset]}),
+    client.readContract({address:executor,abi:bridgeExecutorAbi,functionName:"USDG_WETH_FEE"}),
+    Promise.all((Object.keys(expected) as Array<keyof typeof expected>).map(async functionName=>{
+      const value=await client.readContract({address:executor,abi:bridgeExecutorAbi,functionName});
+      return value.toLowerCase()===expected[functionName].toLowerCase();
+    })),
+  ]);
+  if(!code || code==="0x" || !allowed || keccak256(code)!==hash || fee!==100 || identities.some(match=>!match)
+    || configured[0]!== (route.kind==="v3"?1:2) || configured[1]!==route.fee || configured[2]!==route.tickSpacing || configured[3]!==zeroAddress)
+    throw new Error("PONS_BRIDGE_EXECUTOR_NOT_READY");
+  return executor;
+}
+
+async function quoteAutomatedFeeBridge(client: ReturnType<typeof rpcClient>, factory: Address, launch: CachedPonsLaunch, route: PonsUsdgBridgeRoute, amount: bigint) {
+  await assertInstalledPonsBridge(route);
+  const quote=await quotePonsUsdgBridge(route,amount,"to-native",{
+    v3:async(input,output,fee,amountIn)=>{
+      const result=await client.simulateContract({address:requiredAddress("AUTOMATED_FEE_V3_QUOTER_ADDRESS"),abi:quoterAbi,
+        functionName:"quoteExactInputSingle",args:[{tokenIn:input,tokenOut:output,fee,amountIn,sqrtPriceLimitX96:0n}]});
+      return result.result[0];
+    },
+    v4:(input,output,r,amountIn)=>quoteAutomatedFeeV4(client,factory,{...launch,poolFee:r.fee,tickSpacing:r.tickSpacing},input,output,amountIn,r.hook),
+  });
+  return quote.amountOut;
+}
+
+function bridgeFundingQuotePorts(client: ReturnType<typeof rpcClient>, quoter: Address, v4Quoter: Address) {
+  return {
+    v3:async(input:Address,output:Address,fee:number,amountIn:bigint)=>{
+      const quote=await client.simulateContract({address:quoter,abi:quoterAbi,functionName:"quoteExactInputSingle",
+        args:[{tokenIn:input,tokenOut:output,fee,amountIn,sqrtPriceLimitX96:0n}]});return quote.result[0];
+    },
+    v4:async(input:Address,output:Address,route:PonsUsdgBridgeRoute,amountIn:bigint)=>{
+      const first=BigInt(input)<BigInt(output);
+      const quote=await client.simulateContract({address:v4Quoter,abi:v4QuoterAbi,functionName:"quoteExactInputSingle",args:[{
+        poolKey:{currency0:first?input:output,currency1:first?output:input,fee:route.fee,tickSpacing:route.tickSpacing,hooks:route.hook},
+        zeroForOne:first,exactAmount:amountIn,hookData:"0x"}]});return quote.result[0];
+    },
+  };
 }
 
 export async function automatedFeeClaimableBalance(request: AutomatedFeeClaimableRequest) {
@@ -756,15 +874,19 @@ export async function authorizeAutomatedFeeQuote(request: AutomatedFeeQuoteReque
   const slippageBps = automatedFeeSlippageBps();
   let routeData: Hex = "0x";
   let nativeForPonsbot = quotedBuybackAmount;
+  const bridge = currentFeeVersion()===3 ? ponsUsdgBridgeRoute(pairAsset) : undefined;
   const routeTarget = pairAsset === zeroAddress
     ? requiredAddress("AUTOMATED_FEE_NATIVE_BUYBACK_EXECUTOR_ADDRESS")
-    : requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS");
+    : bridge ? await assertInstalledPonsBridge(bridge) : requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS");
   if (pairAsset !== zeroAddress) {
+    let quotedNative: bigint;
+    if (bridge) {
+      quotedNative = await quoteAutomatedFeeBridge(client,ponsFactory,launched,bridge,quotedBuybackAmount);
+    } else {
     const pairedExecutor = requiredAddress("AUTOMATED_FEE_PAIRED_BUYBACK_EXECUTOR_ADDRESS");
     const configuredRoute = await client.readContract({
       address: pairedExecutor, abi: automatedFeePairedExecutorAbi, functionName: "pairRoutes", args: [pairAsset],
     });
-    let quotedNative: bigint;
     if (configuredRoute[0] === 1) {
       const quote = await client.simulateContract({
         address: requiredAddress("AUTOMATED_FEE_V3_QUOTER_ADDRESS"), abi: quoterAbi,
@@ -785,6 +907,7 @@ export async function authorizeAutomatedFeeQuote(request: AutomatedFeeQuoteReque
       );
     } else {
       throw new Error("paired asset has no approved automated buyback route");
+    }
     }
     nativeForPonsbot = quotedNative * BigInt(10_000 - slippageBps) / 10_000n;
     if (nativeForPonsbot === 0n) throw new Error("paired automated fee quote is below minimum output");
@@ -1123,7 +1246,7 @@ export async function prepareAutomatedFeeControllerTransaction(request: Automate
       throw new Error("wallet no longer controls this automated fee vault");
     }
   }
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   if (account.address.toLowerCase() !== request.expectedAddress.toLowerCase()) throw new Error("automated fee controller CDP mismatch");
   const data = layerCall?.data ?? automatedFeeControllerCalldata(request.operation);
   const target = layerCall?.to ?? vault;
@@ -1866,7 +1989,7 @@ async function prepareGraduatedPonsV4Buy(request: ExecutionRequest, owner: Addre
   if (allowance < amountIn) return prepareApproval(request, pair, infrastructure.permit2, amountIn, "pair-permit2-approval");
   const [, , nonce] = await client.readContract({ address: infrastructure.permit2, abi: permit2Abi, functionName: "allowance", args: [owner, pair, infrastructure.router] });
   const permit = { details: { token: pair, amount: amountIn, expiration: now + 30 * 24 * 60 * 60, nonce }, spender: infrastructure.router, sigDeadline: deadline };
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   const signature = await account.signTypedData({
     domain: { name: "Permit2", chainId: ROBINHOOD_CHAIN_ID, verifyingContract: infrastructure.permit2 },
     types: {
@@ -1928,7 +2051,7 @@ async function prepareIndexedNativeV4Sell(
     spender: infrastructure.router,
     sigDeadline: deadline,
   };
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   const signature = await account.signTypedData({
     domain: { name: "Permit2", chainId: ROBINHOOD_CHAIN_ID, verifyingContract: infrastructure.permit2 },
     types: {
@@ -2186,7 +2309,7 @@ type TokenValueRoute = {
 /** Value existing holdings using read-only quotes. Never simulate a funded buy
  * from the owner: transferring tokens only needs token holdings plus gas, not
  * the quoted amount of ETH or paired assets. No approvals or swaps are made. */
-async function tokensForEthValue(token: Address, ethAmount: bigint, route: TokenValueRoute, visited: string[] = []): Promise<bigint> {
+export async function tokensForEthValue(token: Address, ethAmount: bigint, route: TokenValueRoute, visited: string[] = []): Promise<bigint> {
   const key = token.toLowerCase();
   if (visited.includes(key) || visited.length >= 3) throw new Error("invalid token valuation route");
   if (key === route.weth.toLowerCase()) return ethAmount;
@@ -2207,12 +2330,18 @@ async function tokensForEthValue(token: Address, ethAmount: bigint, route: Token
     }
     if (launched.phase !== 2) throw new Error("this Pons V2 token is still finalizing its Uniswap V4 pool");
     if (!route.v4Quoter) throw new Error("V4 valuation quoter is missing");
-    const hook = await rpcClient().readContract({ address: route.factory!, abi: ponsFactoryAbi, functionName: "memeHook" });
+    const hook = launched.hook ?? await rpcClient().readContract({ address: (launched.factory || route.factory)!, abi: ponsFactoryAbi, functionName: "memeHook" });
     const pairFirst = BigInt(pair) < BigInt(token);
     const poolKey = { currency0: pairFirst ? pair : token, currency1: pairFirst ? token : pair, fee: launched.poolFee, tickSpacing: launched.tickSpacing, hooks: hook };
     const quoted = await quoteV4Pool(poolKey, pairFirst, pairAmount, route.v4Quoter);
     if (!quoted) throw new Error("no usable token valuation route");
     return quoted;
+  }
+  const bridge=ponsUsdgBridgeRoute(token);
+  if(bridge?.kind==="v4") {
+    if(route.weth.toLowerCase()!==PONS_BRIDGE_WETH)throw new Error("invalid bridge WETH");
+    const ports=bridgeFundingQuotePorts(rpcClient(),route.quoter,route.v4Quoter??requiredAddress("PONS_V4_QUOTER_ADDRESS"));
+    return (await quotePonsUsdgBridge(bridge,ethAmount,"from-weth",ports)).amountOut;
   }
   const indexed = indexedNativeV4Pools(token);
   if (indexed.length && route.v4Quoter) {
@@ -2245,7 +2374,7 @@ async function ponsDenominatedSellTokenAmount(token: Address, owner: Address, am
   const ethAmount = unit === "usd" ? await checkedUsdToEthWei(amount) : parseEther(amount);
   const quoteAmount = launched.pairToken === zeroAddress
     ? ethAmount
-    : (await bestV3Route(infrastructure.weth, launched.pairToken, infrastructure.v3Quoter, ethAmount)).amountOut;
+    : await tokensForEthValue(launched.pairToken,ethAmount,{weth:infrastructure.weth,quoter:infrastructure.v3Quoter,fee:10000,v4Quoter:infrastructure.v4Quoter});
   if (launched.phase === 0) {
     const quote = await client.simulateContract({
       account: owner, address: launched.curve, abi: ponsCurveAbi, functionName: "buy",
@@ -2290,7 +2419,7 @@ async function ethTransferValue(owner: Address, recipient: Address, amount: stri
 async function prepareUnsignedWithAccount(request: Omit<ExecutionRequest, "operation">, to: Address, data: Hex, value: bigint, minimumBlock?: bigint, gasQuote?: TransactionGasQuote, launchFee?: bigint) {
   const client = rpcClient();
   if (await client.getChainId() !== ROBINHOOD_CHAIN_ID) throw new Error("RPC chain mismatch");
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   if (account.address.toLowerCase() !== request.expectedFrom.toLowerCase()) throw new Error("wallet owner mismatch");
   if (minimumBlock !== undefined && await client.getBlockNumber({ cacheTime: 0 }) < minimumBlock) throw new Error("LP_RPC_BEHIND_CONFIRMED_STEP");
   // Simulation-only funding lets an empty wallet produce a real execution and
@@ -2344,7 +2473,7 @@ export async function prepareUnsigned(request: Omit<ExecutionRequest, "operation
 }
 
 export async function signPreparedEnvelope(request: Omit<ExecutionRequest, "operation">, envelope: Awaited<ReturnType<typeof prepareUnsigned>>) {
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   if (account.address.toLowerCase() !== request.expectedFrom.toLowerCase()) throw new Error("wallet owner mismatch");
   const { signature } = await cdp().evm.signTransaction({ address: account.address, transaction: envelope.unsignedTransaction, idempotencyKey: request.idempotencyKey });
   return {
@@ -2441,7 +2570,7 @@ async function prepareGraduatedPonsV4Sell(request: ExecutionRequest, owner: Addr
     details: { token, amount, expiration: now + 30 * 24 * 60 * 60, nonce },
     spender: infrastructure.router, sigDeadline: BigInt(now + 10 * 60),
   };
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   const signature = await account.signTypedData({
     domain: { name: "Permit2", chainId: ROBINHOOD_CHAIN_ID, verifyingContract: infrastructure.permit2 },
     types: {
@@ -2475,19 +2604,16 @@ function launchSalt(request: ExecutionRequest) {
 async function vanityLaunchSalt(
   client: ReturnType<typeof rpcClient>, request: ExecutionRequest,
   operation: Extract<ExecutionRequest["operation"], { type: "pons_v2_launch" | "pons_v2_launch_and_buy" }>,
-  factory: Address, owner: Address, pairToken: Address,
+  factory: Address, owner: Address, pairToken: Address, v3Snapshot?: Awaited<ReturnType<typeof readPonsV3LaunchState>>,
 ) {
   if (isPonsV3Factory(factory)) {
     const salt = (operation.preparedSalt || launchSalt(request)) as Hex;
-    const [terms, fee] = await Promise.all([
-      client.readContract({address: factory, abi: ponsV3FactoryAbi, functionName:"previewLaunchEconomics",args:[BigInt(operation.launchConfigId),pairToken]}),
-      client.readContract({address: factory, abi: ponsV3FactoryAbi, functionName:"launchFee"}),
-    ]);
+    const {terms,fee,blockNumber} = v3Snapshot ?? await readPonsV3LaunchState(owner,pairToken,BigInt(operation.launchConfigId));
     const result = await client.simulateContract({account:owner,address:factory,abi:ponsV3FactoryAbi,functionName:"launchTokenInstant",
       args:[{name:operation.name,symbol:operation.symbol,logo:operation.imageUri,description:operation.description,
         socials:{...operation.socials,discord:"",farcaster:""},creatorFeeRecipient:operation.creatorFeeRecipient as Address,
-        creatorTaxBps:0,buybackEnabled:false,expectedEconomics:terms,salt},BigInt(operation.launchConfigId),pairToken,0n,0n],
-      value:fee,stateOverride:[{address:owner,balance:fee+parseEther("100")}],
+        creatorTaxBps:operation.creatorTaxBps??0,buybackEnabled:operation.nativeBuybackEnabled??false,expectedEconomics:terms,salt},BigInt(operation.launchConfigId),pairToken,0n,0n],
+      value:fee,blockNumber,stateOverride:[{address:owner,balance:fee+parseEther("100")}],
     });
     if (operation.predictedTokenAddress && result.result[0].toLowerCase()!==operation.predictedTokenAddress.toLowerCase())
       throw new Error("Persisted V3 launch prediction changed");
@@ -2509,7 +2635,7 @@ async function vanityLaunchSalt(
     pairToken, creatorFeeRecipient, originalDeployer: owner, feePolicy: memeHook, policy,
     feeEscrow, buybackVault,
     phantomQuote: pairEconomics?.phantomQuote || config.phantomQuote,
-    curveFeeBps: config.curveFeeBps, creatorTaxBps: 0n, buybackEnabled: false,
+    curveFeeBps: config.curveFeeBps, creatorTaxBps: BigInt(operation.creatorTaxBps??0), buybackEnabled: operation.nativeBuybackEnabled??false,
     graduationThreshold: pairEconomics?.graduationThreshold || config.graduationThreshold, supply: config.supply,
     name: operation.name, symbol: operation.symbol, logo: operation.imageUri, description: operation.description,
     socials: { twitter: operation.socials.twitter, telegram: operation.socials.telegram, discord: "", website: operation.socials.website, farcaster: "" },
@@ -2691,7 +2817,7 @@ async function preparePonsLaunch(
   const params = {
     name: operation.name, symbol: operation.symbol, logo: operation.imageUri, description: operation.description,
     socials: { twitter: operation.socials.twitter, telegram: operation.socials.telegram, discord: "", website: operation.socials.website, farcaster: "" },
-    creatorFeeRecipient: operation.creatorFeeRecipient as Address, creatorTaxBps: 0, buybackEnabled: false,
+    creatorFeeRecipient: operation.creatorFeeRecipient as Address, creatorTaxBps: operation.creatorTaxBps??0, buybackEnabled: operation.nativeBuybackEnabled??false,
     expectedEconomics, salt: vanity.salt,
   } as const;
   if (operation.type === "pons_v2_launch") {
@@ -2731,7 +2857,7 @@ async function preparePonsLaunch(
       client.readContract({ address: pairToken, abi: tokenAbi, functionName: "allowance", args: [owner, router] }),
     ]);
     quoteIn = operation.devBuy.unit === "usd"
-      ? (await bestV3Route(operation.wethAddress as Address, pairToken, operation.quoterAddress as Address, await checkedUsdToEthWei(operation.devBuy.amount))).amountOut
+      ? await tokensForEthValue(pairToken,await checkedUsdToEthWei(operation.devBuy.amount),{weth:operation.wethAddress as Address,quoter:operation.quoterAddress as Address,fee:10000,v4Quoter:requiredAddress("PONS_V4_QUOTER_ADDRESS")})
       : parseUnits(operation.devBuy.amount, metadata.decimals);
     if (allowance < quoteIn) {
       if (fundingEstimateOnly) throw new Error("paired asset approval is required before estimating launch sponsorship");
@@ -2769,17 +2895,9 @@ async function preparePonsLaunch(
 async function preparePonsV3Launch(request: ExecutionRequest, operation: PonsLaunchOperation, estimateOnly: boolean): Promise<PreparedPonsLaunch | FreeLaunchFundingEstimate> {
   const client=rpcClient(), owner=request.expectedFrom as Address, factory=PONS_V3_FACTORY;
   const pair=operation.pairToken as Address, configId=BigInt(operation.launchConfigId);
-  const [allowed, approved, config, terms, fee]=await Promise.all([
-    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"canLaunch",args:[owner]}),
-    pair===zeroAddress ? true : client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"approvedPairTokens",args:[pair]}),
-    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"getLaunchConfig",args:[configId]}),
-    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"previewLaunchEconomics",args:[configId,pair]}),
-    client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"launchFee"}),
-  ]);
-  if (!allowed || !config[4]) throw new Error("Pons launches are currently unavailable");
-  if (!approved) throw new Error("Pons does not support this pairing asset");
-  let quote=0n, supply=config[0], tick=config[3];
-  if (pair!==zeroAddress) {const economics=await client.readContract({address:factory,abi:ponsV3FactoryAbi,functionName:"pairTokenEconomics",args:[pair]}); supply=economics[2];tick=economics[1];}
+  const snapshot=await readPonsV3LaunchState(owner,pair,configId);
+  const {terms,fee,supply,tick}=snapshot;
+  let quote=0n;
   if (operation.devBuy) {
     if(pair===zeroAddress) {
       if(operation.devBuy.unit==="pair") throw new Error("An ETH opening buy must use ETH or USD");
@@ -2787,15 +2905,15 @@ async function preparePonsV3Launch(request: ExecutionRequest, operation: PonsLau
     } else {
       const metadata=await tokenMetadata(pair);
       if(operation.devBuy.unit==="eth") throw new Error("A paired opening buy must use the paired asset or USD");
-      quote=operation.devBuy.unit==="usd" ? (await bestV3Route(operation.wethAddress as Address,pair,operation.quoterAddress as Address,await checkedUsdToEthWei(operation.devBuy.amount))).amountOut : parseUnits(operation.devBuy.amount,metadata.decimals);
+      quote=operation.devBuy.unit==="usd" ? await tokensForEthValue(pair,await checkedUsdToEthWei(operation.devBuy.amount),{weth:operation.wethAddress as Address,quoter:operation.quoterAddress as Address,fee:10000,v4Quoter:requiredAddress("PONS_V4_QUOTER_ADDRESS")}) : parseUnits(operation.devBuy.amount,metadata.decimals);
       const allowance=await client.readContract({address:pair,abi:tokenAbi,functionName:"allowance",args:[owner,factory]});
       if(allowance<quote) {if(estimateOnly)throw new Error("Paired asset approval is required");return prepareApproval(request,pair,factory,quote,"v3-launch-approval");}
     }
   }
-  const prediction=await vanityLaunchSalt(client,request,operation,factory,owner,pair);
+  const prediction=await vanityLaunchSalt(client,request,operation,factory,owner,pair,snapshot);
   const params={name:operation.name,symbol:operation.symbol,logo:operation.imageUri,description:operation.description,
     socials:{...operation.socials,discord:"",farcaster:""},creatorFeeRecipient:operation.creatorFeeRecipient as Address,
-    creatorTaxBps:0,buybackEnabled:false,expectedEconomics:terms,salt:prediction.salt};
+    creatorTaxBps:operation.creatorTaxBps??0,buybackEnabled:operation.nativeBuybackEnabled??false,expectedEconomics:terms,salt:prediction.salt};
   const minimum=ponsV3OpeningMinimum(supply,tick,quote),value=ponsV3LaunchValue(fee,pair,quote);
   const args=[params,configId,pair,quote,minimum] as const;
   const simulation=await client.simulateContract({account:owner,address:factory,abi:ponsV3FactoryAbi,functionName:"launchTokenInstant",args,value,
@@ -2850,7 +2968,7 @@ export async function freeLaunchFundingEstimate(request: ExecutionRequest) {
   if (operation.type !== "pons_v2_launch" && operation.type !== "pons_v2_launch_and_buy") {
     throw new Error("free launch funding estimate requires a launch operation");
   }
-  const account = await cdp().evm.getOrCreateAccount({ name: accountName(request.ownerReference) });
+  const account = await ownerAccount(request.ownerReference);
   if (account.address.toLowerCase() !== request.expectedFrom.toLowerCase()) throw new Error("wallet owner mismatch");
   return preparePonsLaunch(request, operation, true);
 }
@@ -2907,7 +3025,7 @@ export async function executeTransaction(request: ExecutionRequest) {
       const ethValue = operation.unit === "usd" ? await checkedUsdToEthWei(operation.amount)
         : operation.unit === "eth" ? parseEther(operation.amount) : 0n;
       let quoteIn = nativePair ? ethValue : operation.unit === "usd"
-        ? (await bestV3Route(operation.wethAddress as Address, pons.pairToken, operation.quoterAddress as Address, ethValue)).amountOut
+        ? await tokensForEthValue(pons.pairToken,ethValue,{weth:operation.wethAddress as Address,quoter:operation.quoterAddress as Address,fee:10000,v4Quoter:operation.v4QuoterAddress as Address})
         : operation.unit === "pair" ? parseUnits(operation.amount, (await tokenMetadata(pons.pairToken)).decimals) : 0n;
       if (desiredTokens) {
         const pairDecimals = nativePair ? 18 : (await tokenMetadata(pons.pairToken)).decimals;
@@ -2952,6 +3070,23 @@ export async function executeTransaction(request: ExecutionRequest) {
       return { ...(await prepareSigned(request, pons.curve, data, nativePair ? quoteIn : 0n)), ...(await tradeOutputSnapshot(owner, resolved.address)), involvedPairTokenAddress: pons.pairToken };
     }
     if (operation.unit === "pair") throw new Error("paired-asset amounts are only supported for Pons V2 tokens");
+    const bridge=ponsUsdgBridgeRoute(resolved.address);
+    if(bridge?.kind==="v4") {
+      const client=rpcClient(),quoter=configuredAddress("PONS_V4_QUOTER_ADDRESS",operation.v4QuoterAddress);
+      if(operation.wethAddress.toLowerCase()!==PONS_BRIDGE_WETH)throw new Error("invalid bridge WETH");
+      const ports=bridgeFundingQuotePorts(client,operation.quoterAddress as Address,quoter);
+      const value=operation.unit==="token"
+        ? await inputForTokenTarget(parseUnits(operation.amount,resolved.decimals),1_000_000_000_000n,async amount=>(await quotePonsUsdgBridge(bridge,amount,"from-weth",ports)).amountOut)
+        :operation.unit==="usd"?await checkedUsdToEthWei(operation.amount):parseEther(operation.amount);
+      const quote=await quotePonsUsdgBridge(bridge,value,"from-weth",ports);
+      const firstSlippage=Math.floor(operation.slippageBps/2);
+      const usdgIn=quote.intermediateAmount*BigInt(10000-firstSlippage)/10000n;
+      const output=await ports.v4(PONS_BRIDGE_USDG,bridge.asset,bridge,usdgIn);
+      const minimum=output*BigInt(10000-(operation.slippageBps-firstSlippage))/10000n;
+      const data=encodePonsBridgeFunding({route:bridge,owner,ethIn:value,usdgIn,minimumOut:minimum,deadline:BigInt(Math.floor(Date.now()/1000)+600)});
+      return {...(await prepareSigned(request,configuredAddress("PONS_V4_UNIVERSAL_ROUTER_ADDRESS",operation.universalRouterAddress),data,value)),
+        ...(await tradeOutputSnapshot(owner,resolved.address)),involvedPairTokenAddress:zeroAddress};
+    }
     const indexedV4Pools = indexedNativeV4Pools(resolved.address);
     if (indexedV4Pools.length) {
       const quoter = configuredAddress("PONS_V4_QUOTER_ADDRESS", operation.v4QuoterAddress);
@@ -3192,16 +3327,22 @@ export async function transactionStatus(request: TransactionStatusRequest) {
     if (!isPonsV3Factory(transaction.to)) throw new Error("V3 launch transaction destination mismatch");
     const call=decodeFunctionData({abi:ponsV3FactoryAbi,data:transaction.input});
     if(call.functionName!=="launchTokenInstant")throw new Error("Unexpected V3 launch method");
-    const [params,,pair,buyQuote,minimum]=call.args;
+    const [params,configId,pair,buyQuote,minimum]=call.args;
     const event=receipt.logs.filter(log=>isPonsV3Factory(log.address)).flatMap(log=>{
       try {const decoded=decodeEventLog({abi:ponsV3FactoryAbi,data:log.data,topics:log.topics});return decoded.eventName==="TokenLaunchedInstant"?[decoded.args]:[];}catch{return [];}
     });
-    if(event.length!==1 || event[0].deployer.toLowerCase()!==request.expectedFrom.toLowerCase() || event[0].pairToken.toLowerCase()!==pair.toLowerCase())throw new Error("V3 launch event mismatch");
+    if(event.length!==1 || event[0].deployer.toLowerCase()!==request.expectedFrom.toLowerCase()
+      || event[0].pairToken.toLowerCase()!==pair.toLowerCase() || event[0].launchConfigId!==configId
+      || event[0].positionId===0n || (request.expectedTokenAddress && event[0].token.toLowerCase()!==request.expectedTokenAddress.toLowerCase()))throw new Error("V3 launch event mismatch");
     const token=event[0].token;
     const launched=await client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"getLaunchedToken",args:[token],blockNumber:receipt.blockNumber});
-    if(!launched.exists || launched.curve!==zeroAddress || launched.creatorFeeRecipient.toLowerCase()!==params.creatorFeeRecipient.toLowerCase()
+    if(!launched.exists || launched.curve!==zeroAddress || launched.token.toLowerCase()!==token.toLowerCase()
+      || launched.pairToken.toLowerCase()!==pair.toLowerCase() || launched.deployer.toLowerCase()!==request.expectedFrom.toLowerCase()
+      || launched.phase!==2 || launched.creatorTaxBps!==params.creatorTaxBps || launched.buybackEnabled!==params.buybackEnabled
+      || launched.creatorFeeRecipient.toLowerCase()!==params.creatorFeeRecipient.toLowerCase()
       || (request.expectedCreatorFeeRecipient && launched.creatorFeeRecipient.toLowerCase()!==request.expectedCreatorFeeRecipient.toLowerCase()))throw new Error("V3 creator fee recipient mismatch");
     const hook=await client.readContract({address:PONS_V3_FACTORY,abi:ponsV3FactoryAbi,functionName:"hookOf",args:[token],blockNumber:receipt.blockNumber});
+    if(hook===zeroAddress || launched.tickSpacing<=0 || event[0].startTick%launched.tickSpacing!==0)throw new Error("V3 pool identity mismatch");
     result.tokenAddress=token;result.poolAddress=zeroAddress;result.positionId=event[0].positionId.toString();result.protocolVersion=3;
     result.poolId=ponsPoolId(token,pair,launched.poolFee,launched.tickSpacing,hook);
     const transferAbi=parseAbi(["event Transfer(address indexed from,address indexed to,uint256 value)"]);

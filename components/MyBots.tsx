@@ -5,6 +5,7 @@ import { ownerBotIntent, type OwnerBotIntent } from "@/lib/trading-agents/execut
 import type { OwnedBotsResponse } from "@/lib/trading-agents/owner-view";
 import styles from "./MyBots.module.css";
 import { BotPnl } from "./BotPnl";
+import { identifiableBotAsset } from "@/lib/trading-agents/display";
 
 export function MyBots() {
   const [data, setData] = useState<OwnedBotsResponse | null>(null);
@@ -83,7 +84,7 @@ export function MyBots() {
         <p>Sales stay in the bot wallet. Paired-token sales may return the pairing asset instead of ETH.</p>
         {!bot.live ? <p>Live balances could not be loaded. Refresh to try again.</p> : <>
           {!bot.live.complete && <p>Some holdings may not have been discovered yet.</p>}
-          {bot.live.tokens.length ? <ul>{bot.live.tokens.map(holding => <li key={holding.address}>
+          {bot.live.tokens.some(identifiableBotAsset) ? <ul>{bot.live.tokens.filter(identifiableBotAsset).map(holding => <li key={holding.address}>
             <span>${holding.symbol}<small>{formatUnits(BigInt(holding.balance), holding.decimals)}</small><small>{holding.address}</small></span>
             <button type="button" disabled={busy || !data.executionEnabled || !!bot.transactions?.some(tx => tx.state === "active")} onClick={() => void submit(bot.id, { kind: "sell", token: holding.address })}>Sell all</button>
           </li>)}</ul> : <p>No token positions found.</p>}

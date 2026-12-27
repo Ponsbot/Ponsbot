@@ -6,6 +6,7 @@ import * as queue from "../convex/xReplyQueue";
 import * as replies from "../convex/xReplies";
 import { replyQueueExpiresAt, replyQueuePriority, replyQueueWaitMs } from "../lib/x-reply-queue-policy";
 import { feeUpgradeSuccessMessage } from "../lib/fee-upgrade-command";
+import { withGuidedHelpCompletion } from "../lib/guided-help-workflow";
 
 describe("retired Houdini decisions do not intercept active workflows", () => {
   it.each(["yes", "no", "confirm", "cancel", "@Ponsbotfamily confirm!"])("routes %s to the active workflow", text => {
@@ -72,6 +73,7 @@ function fixture() {
         order(d: string) { direction = d === "desc" ? -1 : 1; return q; },
         async unique() { const all = get(); if (all.length > 1) throw Error("not unique"); return all[0] ?? null; },
         async first() { return get()[0] ?? null; }, async take(n: number) { return get().slice(0, n); },
+        async collect() { return get(); },
       };
       return q;
     },
@@ -99,6 +101,19 @@ async function add(ctx: ReturnType<typeof fixture>, key: string, priority: "A" |
 const take = (ctx: ReturnType<typeof fixture>) => invoke(queue.takeNext, ctx, { wakeToken: state(ctx).wakeToken });
 
 describe("unverified daily reply budget", () => {
+  it.each(["exact", "guided", "forged", "wrong-owner", "unconfirmed"])("checks the saved API receipt before allowing a delayed %s confirmation", async scenario => {
+    const ctx = fixture();
+    await ctx.db.insert("xUnverifiedReplyDays", { xUserId: "limited", day: "2026-08-31", count: 10 });
+    await source(ctx, "late-api", "launch", { authorXUserId: "limited", authorVerified: false, retryCount: 8 });
+    const message = "✅ Launched Example (EXAMPLE)!";
+    await ctx.db.insert("walletRequests", { requestId: "api", sourcePostId: "late-api", ownerXUserId: scenario === "wrong-owner" ? "other" : "limited",
+      kind: "launch", status: "confirmed", finalMessage: message, transactionHash: "0xconfirmed" });
+    await ctx.db.insert("walletTransactions", { requestId: "api", callKind: "pons_api_launch", status: scenario === "unconfirmed" ? "submitted" : "confirmed", transactionHash: "0xconfirmed" });
+    const text = scenario === "guided" ? withGuidedHelpCompletion(message) : scenario === "forged" ? "✅ A different request succeeded!" : message;
+    const result = await invoke(queue.enqueue, ctx, { key: "late-api", postId: "late-api", kind: "guided_execution", ok: true, text });
+    expect(result.status).toBe(["exact", "guided"].includes(scenario) ? "queued" : "cancelled");
+    if (result.status === "queued") expect(row(ctx, "late-api").priority).toBe("A");
+  });
   it("warns on 7, caps all kinds at 10, deduplicates, and resets at UTC midnight", async () => {
     const ctx = fixture();
     for (let n = 1; n <= 11; n++) {

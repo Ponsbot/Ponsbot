@@ -10,6 +10,7 @@ export const metadata: Metadata = {
 };
 
 const launchDetails = [
+  { title: "Trading starts at launch", body: "New launches create a Uniswap pool with permanently locked liquidity immediately. There is no bonding-curve graduation step for new tokens." },
   { title: "Choose a name and ticker", body: "Include a name and ticker for your launch." },
   { title: "Add optional details", body: "You can attach artwork and include a description, website, X profile, and Telegram link." },
   { title: "Select a paired asset", body: `ETH is the default. Published alternatives are: ${PUBLISHED_PAIR_LIST}.` },

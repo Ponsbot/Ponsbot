@@ -32,7 +32,7 @@
   { "address": "0xec262a75e413fAfD0dF80480274532C79D42da09", "symbol": "MSTR", "name": "Strategy", "route": { "kind": "v3", "fee": 10000, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
   { "address": "0xD5f3879160bc7c32ebb4dC785F8a4F505888de68", "symbol": "QQQ", "name": "Invesco QQQ", "route": { "kind": "v3", "fee": 3000, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
   { "address": "0x05b37Fb53A299a1b874A619e1c4C404D52C36F4C", "symbol": "RDDT", "name": "Reddit", "route": { "kind": "v3", "fee": 10000, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
-  { "address": "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "symbol": "USDG", "name": "Global Dollar", "route": { "kind": "v3", "fee": 100, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
+  { "address": "0x5fc5360d0400a0fd4f2af552add042d716f1d168", "symbol": "USDG", "name": "Global Dollar", "decimals": 6, "route": { "kind": "v3", "fee": 100, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
   { "address": "0xCEC185eB182c47d1bA1EFc84e6959e18cd620Be4", "symbol": "cbBTC", "name": "Coinbase Wrapped BTC", "decimals": 8, "route": { "kind": "v4", "fee": 2500, "tickSpacing": 25, "hook": "0x0000000000000000000000000000000000000000" } },
   { "address": "0xCceE82fE024c36fA15E1005edE3E9e4787e23D09", "symbol": "HIMS", "name": "Hims & Hers Health", "route": { "kind": "v3", "fee": 3000, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
   { "address": "0x48E39E56aCdbA37b09020C0b734A613C9a2f100A", "symbol": "BB", "name": "BlackBerry", "route": { "kind": "v3", "fee": 10000, "tickSpacing": 0, "hook": "0x0000000000000000000000000000000000000000" } },
@@ -84,5 +84,16 @@
   {"address":"0xa45aBDc77918F7B9199b022eEe400C0BC5712BD2","symbol":"PYPL","name":"PayPal","decimals":18,"route":{"kind":"v4","fee":50000,"tickSpacing":500,"hook":"0x0000000000000000000000000000000000000000"}},
   {"address":"0x9a7842EDed60b0FE1e03eEc342C82A397c821eD0","symbol":"BMNR","name":"BitMine Immersion Technologies","decimals":18,"route":{"kind":"v3","fee":10000,"tickSpacing":0,"hook":"0x0000000000000000000000000000000000000000"}},
   {"address":"0x501B1B3B79750313AD2C4CcCD08586c4C17d7283","symbol":"DIS","name":"Disney","decimals":18,"route":{"kind":"v4","fee":50000,"tickSpacing":500,"hook":"0x0000000000000000000000000000000000000000"}},
-  {"address":"0xbd335Aa5A1693F0121A5c0Ef18A080E9958DA78b","symbol":"UBER","name":"Uber","decimals":18,"route":{"kind":"v4","fee":50000,"tickSpacing":500,"hook":"0x0000000000000000000000000000000000000000"}}
+  {"address":"0xbd335Aa5A1693F0121A5c0Ef18A080E9958DA78b","symbol":"UBER","name":"Uber","decimals":18,"route":{"kind":"v4","fee":50000,"tickSpacing":500,"hook":"0x0000000000000000000000000000000000000000"}},
+  {"address":"0x0ef754390Ff70Ee1F2326B3be86f3E51BD0e425c","symbol":"DKNG","name":"DraftKings","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x22D8e3B004288DA6Da60195A17031eba47d537E7","symbol":"MNST","name":"Monster","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x9cEEd531991D5C04c69A2497056c4b3e984Bca4d","symbol":"DASH","name":"DoorDash","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0xd938E7a9DFC827151815F0caA2Da82dca01De137","symbol":"KO","name":"Coca-Cola","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x4CB1967BF60DEeb4BE4D3274dC319958EFF2f0AA","symbol":"HAS","name":"Hasbro","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x999129F011665F03516186BbF1a61476BC531323","symbol":"DPZ","name":"Domino's Pizza","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x677406e6d47a78Dd9416Cad79D93f8551282e5f6","symbol":"CMG","name":"Chipotle","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x176CdE2a6ae48dC6aF7C3b6FFf52b3f15CDda6d2","symbol":"SBUX","name":"Starbucks","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x8B8dAa9d27741528F567221eD724aBB963D9aB26","symbol":"SONY","name":"Sony","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x94e1c8e6009F4E4717388c02Bed4C08f1Fce7407","symbol":"SPOT","name":"Spotify","decimals":18,"pendingFeeConversion":"USDG"},
+  {"address":"0x9B9C7ef9F0831DD4Af6dE6C525A04A792d577cC4","symbol":"PEP","name":"PepsiCo","decimals":18,"pendingFeeConversion":"USDG"}
 ]

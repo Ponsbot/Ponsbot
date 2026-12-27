@@ -1,4 +1,5 @@
 import { tokenPattern } from "../lib/token-pattern";
+import { isRecoverableLaunchPairMessage } from "../lib/launch-pair-readiness";
 import { makeFunctionReference } from "convex/server";
 import { tradingAgentCapabilities } from "../lib/trading-agents/config";
 const botYardXHandler = makeFunctionReference<"action", { postId: string }, { handled: boolean }>("tradingAgentRuntime:handleX");
@@ -2571,7 +2572,7 @@ export const retryInteraction = internalAction({
         reply = result.message;
         ok = result.ok;
         if (!result.ok && intent.command.kind === "launch"
-          && result.message === "⚠️ Pons doesn’t currently support that pairing asset. Reply with a different pairing asset to continue your launch.") {
+          && isRecoverableLaunchPairMessage(result.message)) {
           const recovery = guidedLaunchExecution
             ? { ...guidedLaunchExecution.state, phase: "pair" as const }
             : guidedLaunchPairRecoveryState(

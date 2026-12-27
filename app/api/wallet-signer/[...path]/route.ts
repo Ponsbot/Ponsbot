@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { prepareApiLaunch, advanceApiLaunch, validateApiReserve } from "@/lib/wallet-signer/pons-launch-api";
 import { resolveAutomatedFeeStack,ponsV3LaunchPreflight } from "@/lib/wallet-signer/service";
 import { withPonsFeeVersion } from "@/lib/wallet-signer/pons-fee-stack";
 import { ZodError } from "zod";
@@ -78,6 +79,9 @@ export async function POST(request: NextRequest, context: { params: Promise<{ pa
   try {
     const path = (await context.params).path.join("/");
     const body = await boundedJson(request, path.startsWith("v1/liquidity/") ? 131_072 : 16_384);
+    if (path === "v1/launch-api/prepare") return NextResponse.json(await prepareApiLaunch(body), {headers:{"cache-control":"no-store"}});
+    if (path === "v1/launch-api/validate-reserve") return NextResponse.json(await validateApiReserve(body), {headers:{"cache-control":"no-store"}});
+    if (path === "v1/launch-api/advance") return NextResponse.json(await advanceApiLaunch(body), {headers:{"cache-control":"no-store"}});
     if(path==="v1/transactions/launch-v3-preflight")return NextResponse.json(await ponsV3LaunchPreflight(body));
     if (path === "v1/agents/markets") return NextResponse.json(await agentMarketSnapshot(body), { headers: { "cache-control": "no-store" } });
     if (path === "v1/agents/live-context") return NextResponse.json(await agentLiveContext(body), { headers: { "cache-control": "no-store" } });

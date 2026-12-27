@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { makeFunctionReference } from "convex/server";
 import { internalMutation } from "./_generated/server";
 import { tradingAgentCapabilities } from "../lib/trading-agents/config";
+import { BOT_YARD_POSITION_SYNC_MS } from "../lib/trading-agents/cadence";
 import { nearestYardPoint, yardPath, advanceYardPath } from "../lib/trading-agents/yard-navigation";
 import { emptyZoneCounts, zoneExits, zoneGates, opposite, type YardDirection, type YardZone } from "../lib/trading-agents/yard-zones";
 
@@ -10,7 +11,7 @@ export const tick = internalMutation({
   args: { cursor: v.optional(v.string()), at: v.optional(v.number()), counts: v.optional(v.object({ center: v.number(), north: v.number(), east: v.number(), south: v.number(), west: v.number() })) },
   handler: async (ctx, args) => {
     if (!tradingAgentCapabilities().website) return;
-    const at = args.at ?? Math.floor(Date.now() / 10000) * 10000;
+    const at = args.at ?? Math.floor(Date.now() / BOT_YARD_POSITION_SYNC_MS) * BOT_YARD_POSITION_SYNC_MS;
     const counts = args.counts ?? emptyZoneCounts();
     const page = await ctx.db.query("tradingAgents").withIndex("by_created").paginate({ cursor: args.cursor ?? null, numItems: 64 });
     for (const bot of page.page) {

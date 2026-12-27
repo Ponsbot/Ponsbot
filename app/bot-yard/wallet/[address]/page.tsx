@@ -4,7 +4,7 @@ import { makeFunctionReference } from "convex/server";
 import { SiteFooter, SiteHeader } from "@/components/SiteChrome";
 import { tradingAgentCapabilities } from "@/lib/trading-agents/config";
 import type { BotYardBot } from "@/lib/trading-agents/yard-view";
-import { botAmount, botAsset, botBuyLabel, botDollars } from "@/lib/trading-agents/display";
+import { botAmount, botAsset, botBuyLabel, botDollars, identifiableBotAsset } from "@/lib/trading-agents/display";
 import { CopyWalletAddress } from "@/components/CopyWalletAddress";
 import { BotLocalTime } from "@/components/BotLocalTime";
 import { BotPnl } from "@/components/BotPnl";
@@ -20,6 +20,7 @@ export default async function BotWalletPage({ params }: { params: Promise<{ addr
   const page = await new ConvexHttpClient(process.env.NEXT_PUBLIC_CONVEX_URL).query(makeFunctionReference<"query", { walletAddress: string }, { bots: BotYardBot[] }>("tradingAgents:publicYard"), { walletAddress: address });
   const bot = page.bots[0]; if (!bot) notFound();
   const holdings = bot.liveHoldings;
+  const visibleHoldings = holdings?.tokens.filter(identifiableBotAsset) ?? [];
   const creator = bot.creatorUsername && /^[A-Za-z0-9_]{1,15}$/.test(bot.creatorUsername) ? bot.creatorUsername : undefined;
   return <main><SiteHeader /><section className={styles.page}>
     <a className={styles.back} href="/bot-yard">← Back to Bot Yard</a>
@@ -36,7 +37,7 @@ export default async function BotWalletPage({ params }: { params: Promise<{ addr
     <BotPnl pnl={bot.pnl} />
     <div className={styles.stats}>
       <article><span>ETH balance</span><strong>{holdings ? `${botAmount(holdings.cashWei)} ETH${botDollars(holdings.cashUsd)}` : "Not checked yet"}</strong></article>
-      <article><span>Token holdings</span>{holdings?.complete ? holdings.tokens.length ? holdings.tokens.map(token => <p key={token.token}>{botAsset(token)}</p>) : <strong>No tokens held</strong> : <strong>Not confirmed</strong>}</article>
+      <article><span>Token holdings</span>{holdings?.complete ? visibleHoldings.length ? visibleHoldings.map(token => <p key={token.token}>{botAsset(token)}</p>) : <strong>No identified tokens to display</strong> : <strong>Not confirmed</strong>}</article>
       <article><span>Bot status</span><strong>{bot.status === "running" ? "Active" : bot.status === "paused" ? "Paused" : "Getting ready"}</strong></article>
     </div>
     <p className={styles.caption}>View the explorer for current balances and full transaction history.</p>

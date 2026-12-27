@@ -23,7 +23,7 @@ describe("bot identity and status", () => {
   it("does not turn personality output into tags or invent token decimals", () => {
     const text = formatBotStatus({ name: "Moss", cashWei: "0", updatedAt: 0, holdings: [], thought: { text: "@victim #tag $TEST", at: 0 },
       trade: { side: "sell", asset: { token: `0x${"1".repeat(40)}`, amount: "123" }, reason: "Taking a break", at: 0 } });
-    expect(text).not.toMatch(/[@#$]/); expect(text).toContain("123 base units"); expect(text).toContain("Paper sold");
+    expect(text).not.toMatch(/[@#$]/); expect(text).not.toContain("base units"); expect(text).toContain("Paper sold an unidentified token");
   });
   it("shows dollar balances and signed combined 24h PNL at the bottom without timestamps", () => {
     const text = formatBotStatus({ name: "Moss", mode: "live", cashWei: "100000000000000000", cashUsd: 250,

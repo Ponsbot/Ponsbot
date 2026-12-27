@@ -6,6 +6,7 @@ import { parseCreatorBurnCommand, launchCreatorBurnOption } from "../lib/creator
 import { TOP_FIVE_SLIPPAGE_BPS } from "../lib/top-five-recovery";
 import { stripDirectLaunchImageInstruction } from "../lib/x-launch-image-policy";
 import { walletAmountUnitsMatchText, EXPLICIT_USD_MESSAGE } from "../lib/explicit-usd-amount";
+import { PONS_PAIR_CATALOG } from "../lib/pair-catalog";
 
 export type AmountUnit = "eth" | "usd" | "token" | "percent";
 
@@ -38,6 +39,8 @@ export type WalletCommand =
       feeRecipient?: string;
       holderFeeSharing?: boolean;
       selfBurnBps?: number;
+      creatorTaxBps?: number;
+      nativeBuybackEnabled?: boolean;
       devBuy?: { amount: string; unit: "eth" | "usd" | "pair" };
     }
   | { kind: "unknown"; reason: string };
@@ -53,6 +56,7 @@ export const DEFAULT_SWAP_SLIPPAGE_BPS = 250;
 // mapping deterministic: the AI may recognize a company name, but execution
 // still normalizes it to the exact indexed ticker before token resolution.
 const RWA_NAME_ALIASES: ReadonlyArray<readonly [string, string]> = [
+  ...PONS_PAIR_CATALOG.flatMap(([, symbol, name]) => [[symbol, symbol] as const, [name, symbol] as const]),
   ["V", "V"], ["Visa", "V"], ["Visa Inc", "V"],
   ["JPM", "JPM"], ["JPMorgan Chase", "JPM"], ["JPMorgan", "JPM"], ["JP Morgan", "JPM"],
   ["MCD", "MCD"], ["McDonald's", "MCD"], ["McDonalds", "MCD"],
@@ -140,7 +144,8 @@ export function knownRwaTicker(value: string) {
 
 export function knownLaunchPairTicker(value: string) {
   const key = canonicalAliasKey(value).replace(/\s+(?:company\s+)?stocks?$/, "");
-  return LAUNCH_PAIR_NAME_ALIASES.find(([name]) => canonicalAliasKey(name) === key)?.[1];
+  return PONS_PAIR_CATALOG.find(([, symbol, name]) => canonicalAliasKey(symbol) === key || canonicalAliasKey(name) === key)?.[1]
+    || LAUNCH_PAIR_NAME_ALIASES.find(([name]) => canonicalAliasKey(name) === key)?.[1];
 }
 
 export function identifierAppearsAsKnownRwa(text: string, ticker: string) {
@@ -315,7 +320,13 @@ export function launchFeeOptionsFromText(text: string) {
   if (assigned && holderFeeSharing) throw new Error("⚠️ Choose only one fee setting: assign fees to a wallet or user, share with holders, or buyback and burn a percentage.");
   const selfBurnBps=launchCreatorBurnOption(operative).bps;
   if(selfBurnBps!==undefined&&(assigned||holderFeeSharing))throw new Error("⚠️ Choose only one fee setting: assign fees to a wallet or user, share with holders, or buyback and burn a percentage.");
-  return { ...(assigned ? { feeRecipient: assigned } : {}), ...(holderFeeSharing ? { holderFeeSharing: true } : {}),...(selfBurnBps!==undefined?{selfBurnBps}:{}) };
+  const tax = operative.match(/\bcreator\s+tax\s*(?:of|:|=)?\s*(\d+(?:\.\d+)?)\s*%/i);
+  if (/\bcreator\s+tax\b/i.test(operative) && !tax) throw new Error("⚠️ Specify creator tax as a percentage from 0% to 10%.");
+  const creatorTaxBps = tax ? Math.round(Number(tax[1]) * 100) : undefined;
+  if (creatorTaxBps !== undefined && (creatorTaxBps > 1000 || Math.abs(Number(tax![1])*100 - creatorTaxBps) > 0.0000001)) throw new Error("⚠️ Creator tax must be from 0% to 10%, with at most two decimal places.");
+  const nativeBuybackEnabled = /\b(?:enable|turn on)\s+(?:pons\s+)?native\s+buyback\b/i.test(operative);
+  return { ...(assigned ? { feeRecipient: assigned } : {}), ...(holderFeeSharing ? { holderFeeSharing: true } : {}),...(selfBurnBps!==undefined?{selfBurnBps}:{}),
+    ...(creatorTaxBps!==undefined?{creatorTaxBps}:{}),...(nativeBuybackEnabled?{nativeBuybackEnabled:true}:{}) };
 }
 
 export function normalizeLaunchFeeOptions(command: WalletCommand, text: string): WalletCommand {
@@ -323,7 +334,8 @@ export function normalizeLaunchFeeOptions(command: WalletCommand, text: string):
   const options = launchFeeOptionsFromText(text);
   // These security-sensitive fields are always grounded deterministically in
   // the original post. Structured AI output cannot invent or broaden them.
-  return { ...command, feeRecipient: options.feeRecipient, holderFeeSharing: options.holderFeeSharing,selfBurnBps:options.selfBurnBps };
+  return { ...command, feeRecipient: options.feeRecipient, holderFeeSharing: options.holderFeeSharing,selfBurnBps:options.selfBurnBps,
+    creatorTaxBps:options.creatorTaxBps,nativeBuybackEnabled:options.nativeBuybackEnabled };
 }
 
 export function normalizeXUrl(value: string) {
@@ -499,7 +511,8 @@ export function extractGroundedPairToken(text: string) {
     || text.match(tokenPattern(/\b\$?(0x[a-fA-F0-9]{40}|[a-zA-Z][a-zA-Z0-9]{0,11})\s+as\s+the\s+pair\b/i))?.[1]
     || text.match(tokenPattern(/\bwith\s+\$?(0x[a-fA-F0-9]{40}|[a-zA-Z][a-zA-Z0-9]{0,11})\s+as\s+the\s+pair\b/i))?.[1]
     || text.match(tokenPattern(/\bwith\s+\$?(0x[a-fA-F0-9]{40}|[a-zA-Z][a-zA-Z0-9]{0,11})\s+(?:as\s+the\s+)?pair(?:ing)?\b/i))?.[1];
-  return namedPairTicker || (candidate && !/^(?:the|and|with|to|as|it|asset|pair|paired|pairing|against|ticker|symbol|name|token|coin)$/i.test(candidate) ? candidate : undefined);
+  return namedPairTicker || (candidate ? knownLaunchPairTicker(candidate) : undefined)
+    || (candidate && !/^(?:the|and|with|to|as|it|asset|pair|paired|pairing|against|ticker|symbol|name|token|coin)$/i.test(candidate) ? candidate : undefined);
 }
 
 function hasInvalidExplicitPairToken(text: string) {
@@ -959,6 +972,8 @@ export function validateStructuredWalletCommand(value: unknown): WalletCommand |
     const selfBurnBps = Number.isInteger(item.selfBurnBps) && Number(item.selfBurnBps) >= 0
       && Number(item.selfBurnBps) <= 10000 ? Number(item.selfBurnBps) : undefined;
     if (selfBurnBps !== undefined && (feeRecipient || holderFeeSharing)) return null;
+    if (item.creatorTaxBps !== undefined && (!Number.isInteger(item.creatorTaxBps) || Number(item.creatorTaxBps)<0 || Number(item.creatorTaxBps)>1000)) return null;
+    if (item.nativeBuybackEnabled !== undefined && typeof item.nativeBuybackEnabled !== "boolean") return null;
     return {
       kind, launchMode: "pons", name: normalizedName, symbol,
       ...(optionalText("description", 280) ? { description: optionalText("description", 280) } : {}),
@@ -969,6 +984,8 @@ export function validateStructuredWalletCommand(value: unknown): WalletCommand |
       ...(feeRecipient ? { feeRecipient } : {}),
       ...(holderFeeSharing ? { holderFeeSharing: true } : {}),
       ...(selfBurnBps !== undefined ? { selfBurnBps } : {}),
+      ...(item.creatorTaxBps !== undefined ? {creatorTaxBps:Number(item.creatorTaxBps)} : {}),
+      ...(item.nativeBuybackEnabled !== undefined ? {nativeBuybackEnabled:item.nativeBuybackEnabled as boolean} : {}),
       ...(devBuy ? { devBuy } : {}),
     };
   }

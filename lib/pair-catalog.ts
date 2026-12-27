@@ -5,8 +5,11 @@ export const PONS_PAIR_CATALOG: ReadonlyArray<readonly [string, string, string, 
 );
 
 export const PUBLISHED_PAIR_SYMBOLS = [
-  ...PONS_PAIR_CATALOG
-    .map(([, symbol]) => symbol)
+  // Indexing an asset is not evidence that the launch fee stack can convert it.
+  // Publish only reviewed, implemented routes; pending USDG bridges stay staged.
+  ...catalog
+    .filter(entry => "route" in entry)
+    .map(entry => entry.symbol)
     .filter((symbol) => !["cbBTC", "USDG"].includes(symbol)),
   "cbBTC",
   "USDG",

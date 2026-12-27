@@ -170,7 +170,7 @@ function explanation(phase: GuidedLaunchPhase) {
     website: "The optional website must be a public web address. It will be normalized to HTTPS.",
     twitter: "The optional X link must identify one X profile, either as @user or an x.com profile URL.",
     telegram: "The optional Telegram link must use the t.me/XXXXX format. A bare @handle is not accepted.",
-    pair: `ETH is the default pairing asset. Supported Pons V2 pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.`,
+    pair: `ETH is the default pairing asset. Supported Pons pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.`,
     dev_buy: "A developer buy purchases tokens for your Pons Bot wallet in the launch transaction. It is optional and uses your wallet funds.",
     fees: "By default, 95% of creator fees go to your Pons Bot wallet and 5% buys back and burns $PONSBOT. You can instead assign your share to another wallet or holders, or use a percentage of it to buy back and burn your launched token.",
     confirm: "Confirmation submits the launch using the details shown. A launch is an on-chain action and cannot be undone.",
@@ -184,7 +184,7 @@ function pairedAssetsQuestion(text: string) {
 }
 
 function pairedAssetsAnswer(phase: GuidedLaunchPhase) {
-  return `🔗 Supported Pons V2 pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.\n\n${guidedLaunchPrompt(phase)}`;
+  return `🔗 Supported Pons pairing assets are ${PUBLISHED_PAIR_SYMBOLS.join(", ")}.\n\n${guidedLaunchPrompt(phase)}`;
 }
 
 function parseGuidedSocials(text: string) {
@@ -289,7 +289,7 @@ function commandText(command: Extract<WalletCommand, { kind: "launch" }>) {
 function summary(state: GuidedLaunchState) {
   const d = state.draft;
   const rows = [
-    "🚀 Review your Pons V2 launch:",
+    "🚀 Review your Pons launch:",
     "",
     `Name: ${displayValue(d.name || "")}`,
     `Ticker: $${d.symbol}`,

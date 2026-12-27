@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Pons Bot Enrollment Wallet (Edge)",
+  "version": "0.2.1",
+  "description": "Local CDP wallet bridge for assisted Pons API enrollment. No transactions or private-key exports.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1:38473/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Pons Bot Enrollment" },
+  "content_scripts": [
+    { "matches": ["https://ponsfamily.com/*"], "js": ["provider.js"], "run_at": "document_start", "world": "MAIN", "all_frames": false },
+    { "matches": ["https://ponsfamily.com/*"], "js": ["content.js"], "run_at": "document_start", "world": "ISOLATED", "all_frames": false }
+  ]
+}

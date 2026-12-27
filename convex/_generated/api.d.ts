@@ -36,6 +36,8 @@ import type * as llm from "../llm.js";
 import type * as marketData from "../marketData.js";
 import type * as pollWalletAuth from "../pollWalletAuth.js";
 import type * as polls from "../polls.js";
+import type * as ponsApiLaunches from "../ponsApiLaunches.js";
+import type * as ponsApiWallets from "../ponsApiWallets.js";
 import type * as ponsV2 from "../ponsV2.js";
 import type * as registry from "../registry.js";
 import type * as retiredWork from "../retiredWork.js";
@@ -98,6 +100,8 @@ declare const fullApi: ApiFromModules<{
   marketData: typeof marketData;
   pollWalletAuth: typeof pollWalletAuth;
   polls: typeof polls;
+  ponsApiLaunches: typeof ponsApiLaunches;
+  ponsApiWallets: typeof ponsApiWallets;
   ponsV2: typeof ponsV2;
   registry: typeof registry;
   retiredWork: typeof retiredWork;

@@ -19,7 +19,7 @@ describe("new Pons quote assets", () => {
   });
   it("publishes and indexes each exactly once", () => {
     for (const symbol of additions) {
-      expect(PUBLISHED_PAIR_SYMBOLS.filter(value => value === symbol)).toHaveLength(1);
+      expect(PUBLISHED_PAIR_SYMBOLS.filter(value => value === symbol)).toHaveLength(symbol === "wsNET" ? 0 : 1);
       expect(PONS_PAIR_CATALOG.filter(([, value]) => value === symbol)).toHaveLength(1);
     }
   });

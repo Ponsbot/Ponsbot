@@ -194,7 +194,7 @@ contract PonsBotPairedBuybackExecutor {
     }
 
     function _pairToNative(address pairAsset, uint256 amountIn, uint256 minimum, uint256 deadline)
-        private returns (uint256 nativeOut)
+        internal virtual returns (uint256 nativeOut)
     {
         uint256 pairBefore = IERC20PairedBuybackExecutor(pairAsset).balanceOf(address(this));
         uint256 nativeBefore = address(this).balance;
@@ -249,7 +249,7 @@ contract PonsBotPairedBuybackExecutor {
         IUniversalRouterPairedBuybackExecutor(universalRouter).execute{value: value}(V4_SWAP_COMMAND, inputs, deadline);
     }
 
-    function _safeApprove(address asset, address spender, uint256 amount) private {
+    function _safeApprove(address asset, address spender, uint256 amount) internal {
         (bool ok, bytes memory result) = asset.call(abi.encodeCall(IERC20PairedBuybackExecutor.approve, (spender, amount)));
         if (!ok || (result.length != 0 && !abi.decode(result, (bool)))) revert TransferFailed();
     }

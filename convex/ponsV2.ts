@@ -1,6 +1,7 @@
 import { createPublicClient, parseAbi, zeroAddress, type Address } from "viem";
 import { reliableHttp } from "../lib/rpc-http";
 import { PONS_PAIR_CATALOG } from "../lib/pair-catalog";
+import { isPonsV3Factory, PONS_V3_FACTORY, ponsV3FactoryAbi } from "../lib/pons-v3";
 import { internal } from "./_generated/api";
 import { internalAction, type ActionCtx } from "./_generated/server";
 import { v } from "convex/values";
@@ -70,7 +71,7 @@ export type PonsPairAsset = {
 };
 
 /**
- * Pons V2's allowlist is a mapping, not an enumerable array. Candidate ERC-20
+ * Both factories' allowlists are mappings, not enumerable arrays. Candidate ERC-20
  * addresses must therefore come from configuration (or a future event indexer),
  * and are revalidated against the factory every time this function runs.
  */
@@ -84,6 +85,7 @@ export async function discoverPonsV2PairAssets(options: {
   if (!factory) throw new Error("Pons V2 factory is required from the contract registry");
   const configured = options.candidates || [];
   const client = createPublicClient({ transport: reliableHttp(rpcUrl) });
+  const instant = isPonsV3Factory(factory);
   const verifiedAt = Date.now();
   const results: PonsPairAsset[] = [{
     address: zeroAddress, symbol: "ETH", name: "Ethereum", decimals: 18, native: true, verifiedAt,
@@ -94,12 +96,17 @@ export async function discoverPonsV2PairAssets(options: {
     try {
       const [approved, economics, symbol, name, decimals] = await Promise.all([
         client.readContract({ address: factory, abi: factoryAbi, functionName: "approvedPairTokens", args: [address] }),
-        client.readContract({ address: factory, abi: factoryAbi, functionName: "pairTokenEconomics", args: [address] }),
+        instant
+          ? client.readContract({ address: factory, abi: ponsV3FactoryAbi, functionName: "pairTokenEconomics", args: [address] })
+          : client.readContract({ address: factory, abi: factoryAbi, functionName: "pairTokenEconomics", args: [address] }),
         client.readContract({ address, abi: tokenAbi, functionName: "symbol" }),
         client.readContract({ address, abi: tokenAbi, functionName: "name" }),
         client.readContract({ address, abi: tokenAbi, functionName: "decimals" }),
       ]);
-      if (approved && economics[0] > 0n && economics[1] > 0n) {
+      const usable = instant
+        ? economics.length === 3 && Number(economics[0]) === decimals && economics[2] > 0n
+        : economics[0] > 0n && economics[1] > 0n;
+      if (approved && usable) {
         results.push({ address, symbol, name, decimals, native: false, verifiedAt });
       }
     } catch (error) {
@@ -115,15 +122,15 @@ export function parsePairCandidates(value: string): Address[] {
 
 export function formatPonsPairReply(assets: PonsPairAsset[]) {
   const labels = assets.map((asset) => asset.native ? "ETH" : `${asset.symbol} (${asset.name})`);
-  return `🔗 Pons V2 currently accepts these launch pairs: ${labels.join(", ")}. I verified the ERC-20 options against the factory just now!`;
+  return `🔗 Pons currently accepts these launch pairs: ${labels.join(", ")}. I verified the ERC-20 options against the selected factory just now!`;
 }
 
 export const refreshRegistry = internalAction({
-  args: { identifier: v.optional(v.string()) },
-  handler: async (ctx, { identifier }): Promise<PonsPairAsset[]> => {
+  args: { identifier: v.optional(v.string()), protocolVersion: v.optional(v.union(v.literal(2), v.literal(3))) },
+  handler: async (ctx, { identifier, protocolVersion }): Promise<PonsPairAsset[]> => {
     await ctx.runMutation(internal.registry.ensureInitialized, {});
     const config = await ctx.runQuery(internal.registry.runtimeConfig, {});
-    const factory = config.contracts.pons_v2_factory as Address | undefined;
+    const factory = protocolVersion === 3 ? PONS_V3_FACTORY : config.contracts.pons_v2_factory as Address | undefined;
     if (!factory) throw new Error("Pons V2 factory is missing from the contract registry");
     if (!identifier || /^\$?eth$/i.test(identifier)) {
       return [{ address: zeroAddress, symbol: "ETH", name: "Ethereum", decimals: 18, native: true, verifiedAt: Date.now() }];

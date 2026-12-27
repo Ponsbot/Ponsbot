@@ -1,4 +1,4 @@
-import { botAmount, botDollars } from "./display";
+import { botAmount, botDollars, identifiableBotAsset } from "./display";
 
 /** One global identity namespace, independent of owner and display capitalization. */
 export function botNameKey(name: string) {
@@ -16,7 +16,7 @@ const safeText = (text: string) => text.replace(/[@$#]/gu, "").replace(/[\r\n\t]
 export type BotStatusAsset = { token: string; amount: string; symbol?: string; decimals?: number; usdValue?: number };
 function amount(asset: BotStatusAsset) {
   const label = asset.symbol ? safeText(asset.symbol).slice(0, 40) : `${asset.token.slice(0, 6)}...${asset.token.slice(-4)}`;
-  if (asset.decimals === undefined || !Number.isInteger(asset.decimals) || asset.decimals < 0 || asset.decimals > 255) return `${asset.amount} base units of ${label}`;
+  if (!identifiableBotAsset(asset)) return "an unidentified token";
   return `${botAmount(asset.amount, asset.decimals)} ${label}${botDollars(asset.usdValue)}`;
 }
 export function formatBotStatus(input: {
@@ -26,11 +26,12 @@ export function formatBotStatus(input: {
   thought?: { text: string; at: number };
   trade?: { side: "buy" | "sell"; asset: BotStatusAsset; reason: string; at: number };
 }) {
+  const holdings = input.holdings.filter(identifiableBotAsset);
   return [
     `🤖 ${safeText(input.name)} — ${input.mode === "live" ? "live trading" : "paper trading"}`,
     `💭 Last thought: ${input.thought ? safeText(input.thought.text) : "No thoughts yet."}`,
     `🔄 Last trade: ${input.trade ? `${input.mode === "live" ? "" : "Paper "}${input.trade.side === "buy" ? "bought" : "sold"} ${amount(input.trade.asset)}. ${safeText(input.trade.reason)}` : "No completed trades yet."}`,
-    input.holdingsAvailable === false ? "💰 I couldn't retrieve the wallet balances right now. Please check again shortly." : `💰 ${input.mode === "live" ? "Wallet" : "Paper"} holdings:\n${botAmount(input.cashWei)} ETH${botDollars(input.cashUsd)}${input.holdings.length ? `\n${input.holdings.map(amount).join("\n")}` : "\nNo tokens held."}`,
+    input.holdingsAvailable === false ? "💰 I couldn't retrieve the wallet balances right now. Please check again shortly." : `💰 ${input.mode === "live" ? "Wallet" : "Paper"} holdings:\n${botAmount(input.cashWei)} ETH${botDollars(input.cashUsd)}${holdings.length ? `\n${holdings.map(amount).join("\n")}` : "\nNo identified tokens to display."}`,
     `24h P&L: ${typeof input.dayPnlUsd === "number" && Number.isFinite(input.dayPnlUsd) ? new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", signDisplay: "exceptZero", minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(input.dayPnlUsd) : "Unavailable"}`,
   ].join("\n\n");
 }

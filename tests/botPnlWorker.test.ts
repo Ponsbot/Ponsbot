@@ -23,7 +23,7 @@ it.each([false,true])("recovers an omitted detail price only with a fresh indepe
 it.each(["failed batch","temporary omission","expired valuation","changed balance"])("handles pricing gaps safely: %s",async(mode)=>{
   enable();const now=Date.now(),token="0x1111111111111111111111111111111111111111",state=initialPnlState();
   state.lots[token]={amount:"100",costUsd:2};state.open=[{token,amount:"100",costUsd:2,at:now-1000}];
-  state.total={at:now-(mode==="expired valuation"?1000000:60000),dayUsd:1,lifetimeUsd:1};
+  state.total={at:now-(mode==="expired valuation"?12_000_001:60000),dayUsd:1,lifetimeUsd:1};
   const previous={...state.total};
   vi.stubGlobal("fetch",vi.fn(async(url:URL)=>({ok:true,json:async()=>url.pathname.endsWith("markets")?{tokens:mode==="failed batch"?[{address:token,decimals:0,priceUsd:.04,priceObservedAt:now}]:[]}:{complete:true,observedAt:now,tokens:[{token,amount:mode==="changed balance"?"110":"100"}]}})));
   if(mode==="failed batch")vi.mocked(geckoSharedFetch).mockRejectedValue(new Error("provider unavailable"));

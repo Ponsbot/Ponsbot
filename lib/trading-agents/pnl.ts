@@ -1,3 +1,4 @@
+import { BOT_PNL_REFERENCE_MAX_AGE_MS } from "./cadence";
 /** Realized USD trading P&L, weighted-average cost. Deposits, withdrawals and gas are excluded. */
 export type BotPnl = { dayUsd: number | null; lifetimeUsd: number | null; at: number; pending: boolean };
 export type PnlState = { version?: number; cursor: number; lots: Record<string, { amount: string; costUsd: number | null }>; lifetimeUsd: number; incomplete: boolean; sales: Array<{ at: number; usd: number | null; token?:string; proceeds?:number|null; pieces?:Array<{amount:string;costUsd:number|null;at:number}> }>; open: Array<{token:string;amount:string;costUsd:number|null;at:number}>; marks:Array<{at:number;prices:Record<string,number>}>; unrealized?:{dayUsd:number|null;lifetimeUsd:number|null;at:number}; total?:{dayUsd:number|null;lifetimeUsd:number|null;at:number} };
@@ -51,7 +52,7 @@ export function markUnrealized(state:PnlState,prices:Record<string,number>,at:nu
     if(!Number.isFinite(price)||price<=0 || (balances && BigInt(balances[token]??'0')!==BigInt(lot.amount))) {lifetime=null;day=null;continue;}
     if(lot.costUsd===null) lifetime=null;
     else if(lifetime!==null) lifetime+=Number(lot.amount)*price-lot.costUsd;
-    const baseline=[...state.marks].reverse().find(m=>m.at<=cutoff && cutoff-m.at<=600000 && m.prices[token]>0);
+    const baseline=[...state.marks].reverse().find(m=>m.at<=cutoff && cutoff-m.at<=BOT_PNL_REFERENCE_MAX_AGE_MS && m.prices[token]>0);
     for(const piece of state.open.filter(p=>p.token===token)) {
       const basis=piece.at>cutoff?piece.costUsd:baseline?Number(piece.amount)*baseline.prices[token]:null;
       if(basis===null) day=null;
@@ -65,7 +66,7 @@ export function markUnrealized(state:PnlState,prices:Record<string,number>,at:nu
   let realizedDay:number|null=0;
   for(const sale of state.sales.filter(s=>s.at>cutoff && s.at<=at)) {
     if(!sale.pieces || !sale.token || sale.proceeds==null) {realizedDay=null;break;}
-    const baseline=[...state.marks].reverse().find(m=>m.at<=cutoff && cutoff-m.at<=600000 && m.prices[sale.token!]>0);
+    const baseline=[...state.marks].reverse().find(m=>m.at<=cutoff && cutoff-m.at<=BOT_PNL_REFERENCE_MAX_AGE_MS && m.prices[sale.token!]>0);
     let reference:number|null=0;
     for(const piece of sale.pieces) {
       if(BigInt(piece.amount)===0n) continue;
@@ -79,7 +80,7 @@ export function markUnrealized(state:PnlState,prices:Record<string,number>,at:nu
   const totalDay=day===null||realizedDay===null?null:day+realizedDay;
   const totalLifetime=lifetime===null||state.incomplete?null:lifetime+state.lifetimeUsd;
   state.total={at,dayUsd:totalDay!==null&&Number.isFinite(totalDay)?totalDay:null,lifetimeUsd:totalLifetime!==null&&Number.isFinite(totalLifetime)?totalLifetime:null};
-  state.marks=state.marks.filter(m=>m.at>=cutoff-600000);
+  state.marks=state.marks.filter(m=>m.at>=cutoff-BOT_PNL_REFERENCE_MAX_AGE_MS);
   if(!state.marks.length || at-state.marks[state.marks.length-1].at>=60000) state.marks.push({at,prices});
   // Older purchases share the same daily reference; compact them to bound history size.
   const recent=state.open.filter(p=>p.at>cutoff), older=new Map<string,PnlState['open'][number]>();

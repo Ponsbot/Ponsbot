@@ -324,9 +324,9 @@ describe("Bot Yard staging", () => {
       expect(await invoke(agents.finishPaperCycle, ctx, { cycleId: lease.cycleId, leaseToken, decisionJson: JSON.stringify(kind === "thought" ? { thought: "Watching for activity." } : { action: "hold", reason: "No funds yet." }) })).toMatchObject({ status: "held" });
       const after = (await db.get(id))!.schedule as typeof schedule;
       const delay = (kind === "thought" ? after.nextThoughtAt : after.nextTradeAt) - Date.now();
-      const interval = (kind === "thought" ? 30 : 45) * 60_000;
-      expect(Math.abs(delay - interval)).toBeGreaterThanOrEqual(60_000);
-      expect(Math.abs(delay - interval)).toBeLessThanOrEqual(120_000);
+      const interval = (kind === "thought" ? 180 : 270) * 60_000;
+      expect(Math.abs(delay - interval)).toBeGreaterThanOrEqual(360_000);
+      expect(Math.abs(delay - interval)).toBeLessThanOrEqual(720_000);
     }
     expect([...seen].sort()).toEqual(["thought", "trade"]);
     expect(await invoke(agents.leaseNextPaperCycle, ctx, { leaseToken })).toBeNull();
@@ -351,8 +351,8 @@ describe("Bot Yard staging", () => {
     expect(await invoke(agents.leaseNextPaperCycle, ctx, { leaseToken })).toBeNull();
     expect(await db.get(trade.cycleId)).toMatchObject({ status: "abandoned" });
     const schedule = (await db.get(id))!.schedule as { nextTradeAt: number };
-    expect(schedule.nextTradeAt - Date.now()).toBeGreaterThanOrEqual(43 * 60_000);
-    expect(schedule.nextTradeAt - Date.now()).toBeLessThanOrEqual(47 * 60_000);
+    expect(schedule.nextTradeAt - Date.now()).toBeGreaterThanOrEqual(258 * 60_000);
+    expect(schedule.nextTradeAt - Date.now()).toBeLessThanOrEqual(282 * 60_000);
   });
   it("does not expose internal identity, policy, or worker data in Yard DTOs", async () => {
     const { ctx, id } = await yard();

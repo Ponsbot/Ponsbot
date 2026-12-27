@@ -1,5 +1,5 @@
 import { v } from "convex/values";
-import { backgroundInterval } from "../lib/background-cadence";
+import { BOT_PNL_REFRESH_MS, BOT_PNL_RETRY_MS, BOT_PNL_REFERENCE_MAX_AGE_MS } from "../lib/trading-agents/cadence";
 import { makeFunctionReference } from "convex/server";
 import { internalAction, internalMutation, internalQuery } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
@@ -38,7 +38,7 @@ export const save = internalMutation({args:{agentId:v.id("tradingAgents"),expect
     if(!job || job.agentId!==args.agentId || job.state==="active" || !Number.isFinite(value.usd) || value.usd<0) throw new Error("PNL_DISPLAY_VALUE_INVALID");
     await ctx.db.patch(job._id,{tradeUsd:value.usd});
   }
-  await ctx.db.patch(agent._id,{pnlStateJson:args.stateJson,pnlAt:Date.now(),pnlPending:args.pending,pnlNextAt:Date.now()+backgroundInterval(args.pending?60000:300000)});
+  await ctx.db.patch(agent._id,{pnlStateJson:args.stateJson,pnlAt:Date.now(),pnlPending:args.pending,pnlNextAt:Date.now()+(args.pending?BOT_PNL_RETRY_MS:BOT_PNL_REFRESH_MS)});
   return true;
 }});
 const auditSchema=z.object({fill:z.object({token:z.string().regex(/^0x[0-9a-f]{40}$/),side:z.enum(["buy","sell"]),amount:z.string().regex(/^[1-9]\d*$/),at:z.number().positive(),cashWei:z.string().regex(/^\d+$/).nullable()}).nullable()});
@@ -140,7 +140,7 @@ export const tick=internalAction({args:{},handler:async ctx=>{
         // Never carry it across an accounting change or unexplained token transfer.
         const priorState=loadPnlState(work.stateJson);
         const unchanged=state.cursor===priorState.cursor && Object.entries({...state.lots,...balances}).every(([token])=>BigInt(balances[token]??'0')===BigInt(state.lots[token]?.amount??'0'));
-        if(unchanged && previous && previous.at<=now && now-previous.at<=900000)
+        if(unchanged && previous && previous.at<=now && now-previous.at<=BOT_PNL_REFERENCE_MAX_AGE_MS)
           state.total=previous;
       }
     } catch { pending=true; }
