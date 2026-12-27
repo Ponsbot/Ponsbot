@@ -4,17 +4,17 @@ import { botYardPreviewAllowed } from "../lib/trading-agents/config";
 import { botSpriteDataUrl, createBotSprite } from "../lib/trading-agents/sprite";
 import { botWalletLinks } from "../lib/trading-agents/yard-view";
 
-it("scales the initial, thought and trade cadence to one-sixth frequency", () => {
+it("doubles the former one-sixth activity rate to one-third frequency", () => {
   const initial = initialYardSchedule(1000);
-  expect(initial.nextThoughtAt).toBeGreaterThanOrEqual(361000);
-  expect(initial.nextThoughtAt).toBeLessThanOrEqual(1801000);
-  expect(initial.nextTradeAt).toBeGreaterThanOrEqual(361000);
-  expect(initial.nextTradeAt).toBeLessThanOrEqual(1801000);
+  expect(initial.nextThoughtAt).toBeGreaterThanOrEqual(181000);
+  expect(initial.nextThoughtAt).toBeLessThanOrEqual(901000);
+  expect(initial.nextTradeAt).toBeGreaterThanOrEqual(181000);
+  expect(initial.nextTradeAt).toBeLessThanOrEqual(901000);
   const thought = advanceYardSchedule(initial, "thought", 90000);
-  expect(Math.abs(thought.nextThoughtAt-90000-10800000)).toBeGreaterThanOrEqual(360000);
-  expect(Math.abs(thought.nextThoughtAt-90000-10800000)).toBeLessThanOrEqual(720000);
+  expect(Math.abs(thought.nextThoughtAt-90000-5400000)).toBeGreaterThanOrEqual(180000);
+  expect(Math.abs(thought.nextThoughtAt-90000-5400000)).toBeLessThanOrEqual(360000);
   expect(dueYardCycle(thought, initial.nextTradeAt)).toBe("trade");
-  expect(Math.abs(advanceYardSchedule(thought, "trade", 180000).nextTradeAt-180000-16200000)).toBeLessThanOrEqual(720000);
+  expect(Math.abs(advanceYardSchedule(thought, "trade", 180000).nextTradeAt-180000-8100000)).toBeLessThanOrEqual(360000);
 });
 
 describe("bot creation grammar", () => {

@@ -2,15 +2,17 @@ import { expect, it } from "vitest";
 import { readFileSync } from "node:fs";
 import { botAsset, identifiableBotAsset } from "../lib/trading-agents/display";
 import { formatBotStatus } from "../lib/trading-agents/status";
-import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_WORKER_TICK_MS, BOT_YARD_VIEW_REFRESH_MS, BOT_PNL_TICK_MS, BOT_PNL_REFRESH_MS } from "../lib/trading-agents/cadence";
+import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_WORKER_TICK_MS, BOT_YARD_VIEW_REFRESH_MS, BOT_PNL_TICK_MS, BOT_PNL_REFRESH_MS, BOT_PNL_RETRY_MS, BOT_PNL_REFERENCE_MAX_AGE_MS } from "../lib/trading-agents/cadence";
 import { applyPnlFill, initialPnlState, markUnrealized } from "../lib/trading-agents/pnl";
 
-it("scales each routine background and browser frequency by six, not recovery", () => {
-  expect(BOT_YARD_POSITION_SYNC_MS).toBe(60_000);
-  expect(BOT_YARD_WORKER_TICK_MS).toBe(360_000);
-  expect(BOT_YARD_VIEW_REFRESH_MS).toBe(180_000);
-  expect(BOT_PNL_TICK_MS).toBe(1_200_000);
-  expect(BOT_PNL_REFRESH_MS).toBe(6_000_000);
+it("doubles routine background and browser rates without changing recovery or valuation retention", () => {
+  expect(BOT_YARD_POSITION_SYNC_MS).toBe(30_000);
+  expect(BOT_YARD_WORKER_TICK_MS).toBe(180_000);
+  expect(BOT_YARD_VIEW_REFRESH_MS).toBe(90_000);
+  expect(BOT_PNL_TICK_MS).toBe(600_000);
+  expect(BOT_PNL_REFRESH_MS).toBe(3_000_000);
+  expect(BOT_PNL_RETRY_MS).toBe(600_000);
+  expect(BOT_PNL_REFERENCE_MAX_AGE_MS).toBe(12_000_000);
   const crons = readFileSync("convex/crons.ts", "utf8");
   expect(crons).toContain('"recover owner bot transactions", { minutes: 1 }');
   expect(readFileSync("components/MyBots.tsx", "utf8")).toContain("}, 10000)");

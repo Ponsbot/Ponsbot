@@ -1,18 +1,21 @@
 # Bot Yard routine cadence
 
-Routine autonomous activity runs at one-sixth its previous frequency:
+Routine autonomous activity now runs twice as often as the reduced cadence
+(one-third of the original frequency):
 
 | Work | Previous | New |
 | --- | --- | --- |
-| Thoughts | 30 minutes | 3 hours |
-| Trade decisions | 45 minutes | 4.5 hours |
-| Cycle jitter | +/- 1–2 minutes | +/- 6–12 minutes |
-| Initial slots | 1–5 minutes | 6–30 minutes |
-| Worker dispatch | 1 minute | 6 minutes |
-| Canonical position writes and browser position reads | 10 seconds | 1 minute |
-| Browser log/holdings refresh | 30 seconds | 3 minutes |
-| P&L worker dispatch | 200 seconds | 20 minutes |
-| Per-bot routine P&L refresh | 16 minutes 40 seconds | 100 minutes |
+| Thoughts | 3 hours | 90 minutes |
+| Trade decisions | 4.5 hours | 135 minutes |
+| Cycle jitter | +/- 6–12 minutes | +/- 3–6 minutes |
+| Initial slots | 6–30 minutes | 3–15 minutes |
+| Worker dispatch | 6 minutes | 3 minutes |
+| Canonical position writes and browser position reads | 1 minute | 30 seconds |
+| Browser log/holdings refresh | 3 minutes | 90 seconds |
+| P&L worker dispatch | 20 minutes | 10 minutes |
+| Per-bot routine P&L refresh | 100 minutes | 50 minutes |
+| P&L retry | 20 minutes | 10 minutes |
+| Independent wallet balance refresh | Trade/accounting-dependent | Every 20–25 minutes, plus bounded request time |
 
 Initial and subsequent due slots can run later by up to one dispatcher interval.
 Already persisted due slots are not rewritten; after the next cycle completes,
@@ -21,8 +24,17 @@ Manual check-ins, withdrawals, sells, execution leases, receipt polling, and
 transaction recovery retain their existing behavior. Visual walking stays smooth
 locally without increasing server writes.
 
-P&L's bounded last-verified valuation/reference window is aligned with the slower
-sampling cadence. This does not relax fresh-price checks for trades or introduce
+Balance refresh has its own five-minute dispatcher and does not wait for a
+thought, trade, page visit or accounting backlog. It checks every ready live bot
+(including paused bots), staggering up to 100 wallets by one second each. A
+successful read is normally available within 30 minutes of the previous one.
+Fresh balances from trades/check-ins skip redundant background requests.
+Failed, stale or incomplete reads retain the last verified inventory and retry
+at the next dispatch; provider outages can delay successful refreshes. This is
+read-only maintenance, not permission to sign, trade or move funds.
+
+P&L's bounded last-verified valuation/reference window remains 200 minutes so
+the transition does not invalidate retained values. This does not relax fresh-price checks for trades or introduce
 estimated purchase costs. Daily P&L uses the nearest retained reference at or
 before the rolling boundary and is approximate at this sampling frequency.
 

@@ -1,13 +1,14 @@
 import { cronJobs, makeFunctionReference } from "convex/server";
 import { internal } from "./_generated/api";
 import { backgroundInterval } from "../lib/background-cadence";
-import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_WORKER_TICK_MS, BOT_PNL_TICK_MS } from "../lib/trading-agents/cadence";
+import { BOT_YARD_POSITION_SYNC_MS, BOT_YARD_WORKER_TICK_MS, BOT_PNL_TICK_MS, BOT_BALANCE_TICK_MS } from "../lib/trading-agents/cadence";
 
 const background = (minutes: number) => ({ seconds: backgroundInterval(minutes * 60) });
 
 const crons = cronJobs();
 crons.interval("save canonical bot yard positions", { seconds: BOT_YARD_POSITION_SYNC_MS / 1000 }, makeFunctionReference<"mutation">("tradingAgentPositions:tick"));
 crons.interval("reconcile bot trading pnl", { seconds: BOT_PNL_TICK_MS / 1000 }, makeFunctionReference<"action">("tradingAgentPnl:tick"));
+crons.interval("refresh bot wallet balances", { seconds: BOT_BALANCE_TICK_MS / 1000 }, makeFunctionReference<"mutation">("tradingAgentBalances:tick"));
 // No provider calls or worker starts until both scheduler and paper flags are enabled.
 crons.interval("run staged bot yard workers", { seconds: BOT_YARD_WORKER_TICK_MS / 1000 }, makeFunctionReference<"action">("tradingAgentRuntime:tick"));
 crons.interval("recover poll snapshots and close voting", { minutes: 1 }, internal.polls.recover);

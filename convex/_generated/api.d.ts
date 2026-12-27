@@ -44,6 +44,7 @@ import type * as retiredWork from "../retiredWork.js";
 import type * as site from "../site.js";
 import type * as telegram from "../telegram.js";
 import type * as telegramDeliveries from "../telegramDeliveries.js";
+import type * as tradingAgentBalances from "../tradingAgentBalances.js";
 import type * as tradingAgentExecution from "../tradingAgentExecution.js";
 import type * as tradingAgentLive from "../tradingAgentLive.js";
 import type * as tradingAgentOwners from "../tradingAgentOwners.js";
@@ -108,6 +109,7 @@ declare const fullApi: ApiFromModules<{
   site: typeof site;
   telegram: typeof telegram;
   telegramDeliveries: typeof telegramDeliveries;
+  tradingAgentBalances: typeof tradingAgentBalances;
   tradingAgentExecution: typeof tradingAgentExecution;
   tradingAgentLive: typeof tradingAgentLive;
   tradingAgentOwners: typeof tradingAgentOwners;
