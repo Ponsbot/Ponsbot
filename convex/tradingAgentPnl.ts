@@ -3,13 +3,13 @@ import { BOT_PNL_REFRESH_MS, BOT_PNL_RETRY_MS, BOT_PNL_REFERENCE_MAX_AGE_MS } fr
 import { makeFunctionReference } from "convex/server";
 import { internalAction, internalMutation, internalQuery } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
-import { applyPnlFill, loadPnlState, markUnrealized } from "../lib/trading-agents/pnl";
+import { applyPnlFill, loadPnlState, markUnrealized, pnlValuationTokens } from "../lib/trading-agents/pnl";
 import { geckoSharedFetch } from "../lib/gecko-shared";
 import { tradingAgentCapabilities } from "../lib/trading-agents/config";
 import { z } from "zod";
 import { feePriceBucket, FEE_PRICE_BUCKET_MS, historicalEthCandles } from "../lib/historical-fee-prices";
 
-type Work = { id:Id<"tradingAgents">; walletAddress?:string; holdingTokens?:string[]; stateJson?:string; jobs:Array<{id:Id<"tradingAgentExecutions">;cursor:number;state:string;withdraw:boolean;hasHashes:boolean}> };
+type Work = { id:Id<"tradingAgents">; walletAddress?:string; stateJson?:string; jobs:Array<{id:Id<"tradingAgentExecutions">;cursor:number;state:string;withdraw:boolean;hasHashes:boolean}> };
 export const lease = internalMutation({args:{},handler:async ctx => {
   if(!tradingAgentCapabilities().website) return null;
   const now=Date.now();
@@ -18,7 +18,7 @@ export const lease = internalMutation({args:{},handler:async ctx => {
   await ctx.db.patch(agent._id,{pnlNextAt:now+300000,pnlPending:true});
   const state=loadPnlState(agent.pnlStateJson);
   const jobs=await ctx.db.query("tradingAgentExecutions").withIndex("by_agent",q=>q.eq("agentId",agent._id).gt("_creationTime",state.cursor)).order("asc").take(3);
-  return {id:agent._id,walletAddress:agent.walletAddress,holdingTokens:agent.liveHoldings?.tokens.map(t=>t.token)??[],...(agent.pnlStateJson?{stateJson:agent.pnlStateJson}:{}),jobs:jobs.map(job=>({id:job._id,cursor:job._creationTime,state:job.state,withdraw:JSON.parse(job.intentJson).kind==="withdraw",hasHashes:job.hashes.length>0}))};
+  return {id:agent._id,walletAddress:agent.walletAddress,...(agent.pnlStateJson?{stateJson:agent.pnlStateJson}:{}),jobs:jobs.map(job=>({id:job._id,cursor:job._creationTime,state:job.state,withdraw:JSON.parse(job.intentJson).kind==="withdraw",hasHashes:job.hashes.length>0}))};
 }});
 export const price = internalQuery({args:{at:v.number()},handler:async(ctx,{at})=>{
   const price=await ctx.db.query("historicalEthPrices").withIndex("by_bucket",q=>q.eq("bucketAt",feePriceBucket(at))).unique();
@@ -82,9 +82,14 @@ export const tick=internalAction({args:{},handler:async ctx=>{
   }
   state.sales=state.sales.filter(s=>s.at>Date.now()-86400000);
   // Holdings valuation must not wait for cost-basis auditing or a candle to close.
-  if(work.walletAddress) {
+  const valuationTokens=pnlValuationTokens(state);
+  if(work.walletAddress && !valuationTokens.length) {
+    // A flat trading portfolio needs neither prices nor a wallet-wide scan.
+    // Preserve realized history and any unknown historical basis as-is.
+    markUnrealized(state,{},Date.now(),{});
+  } else if(work.walletAddress) {
     try {
-      const tokens=[...new Set([...Object.entries(state.lots).filter(([,lot])=>BigInt(lot.amount)>0n).map(([token])=>token),...(work.holdingTokens??[])])];
+      const tokens=valuationTokens;
       const base=new URL((process.env.WALLET_SIGNER_URL||`${process.env.NEXT_PUBLIC_SITE_URL}/api/wallet-signer`).replace(/\/$/,"")+"/v1/agents/live-balances");
       if(base.protocol!=="https:"||base.username||base.password) throw new Error("PNL_SIGNER_URL");
       const response=await fetch(base,{method:"POST",headers:{authorization:`Bearer ${process.env.WALLET_SIGNER_TOKEN}`,"content-type":"application/json"},body:JSON.stringify({agentId:work.id,walletAddress:work.walletAddress,tokens}),signal:AbortSignal.timeout(60000)});
@@ -92,11 +97,9 @@ export const tick=internalAction({args:{},handler:async ctx=>{
       const snapshot=z.object({cashWei:z.string().regex(/^\d+$/).optional(),complete:z.literal(true),observedAt:z.number(),tokens:z.array(z.object({token:z.string(),amount:z.string().regex(/^\d+$/)}))}).parse(await response.json());
       const now=Date.now();
       if(snapshot.observedAt>now || now-snapshot.observedAt>60000) throw new Error("PNL_BALANCE_STALE");
-      if(snapshot.cashWei!==undefined) await ctx.runMutation(makeFunctionReference<"mutation">("tradingAgentLive:saveHoldings"),{agentId:work.id,snapshotJson:JSON.stringify(snapshot)});
-      for(const holding of snapshot.tokens) {
-        const token=holding.token.toLowerCase();
-        if(/^0x[0-9a-f]{40}$/.test(token) && BigInt(holding.amount)>0n && !tokens.includes(token)) tokens.push(token);
-      }
+      // This is a tracked-position valuation, not a complete wallet inventory.
+      // Never overwrite liveHoldings with this deliberately filtered snapshot.
+      // The independent balance worker, trades and check-ins refresh inventory.
       const prices:Record<string,number>={};
       // Token detail prices, not the simple endpoint's potentially stale inactive-source price.
       for(let i=0;i<tokens.length;i+=30) {
@@ -130,7 +133,7 @@ export const tick=internalAction({args:{},handler:async ctx=>{
           }
         } catch { /* Missing values remain unknown, never zero. Retry next cycle. */ }
       }
-      const balances=Object.fromEntries(snapshot.tokens.map(t=>[t.token.toLowerCase(),t.amount]));
+      const balances=Object.fromEntries(snapshot.tokens.filter(t=>tokens.includes(t.token.toLowerCase())).map(t=>[t.token.toLowerCase(),t.amount]));
       const previous=state.total;
       markUnrealized(state,prices,now,balances);
       const missingHeldPrice=Object.entries(balances).some(([token,amount])=>BigInt(amount)>0n && !prices[token]);
@@ -139,7 +142,7 @@ export const tick=internalAction({args:{},handler:async ctx=>{
         // Keep an explicitly dated, recent valuation through a transient price outage.
         // Never carry it across an accounting change or unexplained token transfer.
         const priorState=loadPnlState(work.stateJson);
-        const unchanged=state.cursor===priorState.cursor && Object.entries({...state.lots,...balances}).every(([token])=>BigInt(balances[token]??'0')===BigInt(state.lots[token]?.amount??'0'));
+        const unchanged=state.cursor===priorState.cursor && tokens.every(token=>BigInt(balances[token]??'0')===BigInt(state.lots[token]?.amount??'0'));
         if(unchanged && previous && previous.at<=now && now-previous.at<=BOT_PNL_REFERENCE_MAX_AGE_MS)
           state.total=previous;
       }

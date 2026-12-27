@@ -4,6 +4,14 @@ export type BotPnl = { dayUsd: number | null; lifetimeUsd: number | null; at: nu
 export type PnlState = { version?: number; cursor: number; lots: Record<string, { amount: string; costUsd: number | null }>; lifetimeUsd: number; incomplete: boolean; sales: Array<{ at: number; usd: number | null; token?:string; proceeds?:number|null; pieces?:Array<{amount:string;costUsd:number|null;at:number}> }>; open: Array<{token:string;amount:string;costUsd:number|null;at:number}>; marks:Array<{at:number;prices:Record<string,number>}>; unrealized?:{dayUsd:number|null;lifetimeUsd:number|null;at:number}; total?:{dayUsd:number|null;lifetimeUsd:number|null;at:number} };
 export const initialPnlState = (): PnlState => ({ version: 3, cursor: 0, lots: {}, lifetimeUsd: 0, incomplete: false, sales: [], open:[], marks:[] });
 export function loadPnlState(json?:string):PnlState { const state=json?JSON.parse(json) as PnlState:undefined;return state?.version===3?state:initialPnlState(); }
+/** Only bot-purchased open exposure participates in unrealized trading P&L.
+ * Wallet airdrops, unsolicited transfers and residues of closed positions are
+ * not trading profit and must not require a price or purchase-cost guess.
+ * Never filter a genuine purchased lot by its current value: that hides losses.
+ */
+export function pnlValuationTokens(state: PnlState) {
+  return Object.entries(state.lots).filter(([, lot]) => BigInt(lot.amount) > 0n).map(([token]) => token);
+}
 export type PnlFill = { token: string; amount: string; cashUsd: number | null; side: "buy" | "sell"; at: number };
 export function applyPnlFill(state: PnlState, fill: PnlFill) {
   const key = fill.token.toLowerCase(), quantity = BigInt(fill.amount);
@@ -42,7 +50,9 @@ export function pnlDisplay(stateJson: string | undefined, at: number | undefined
   return state.total ? {...state.total,pending} : {dayUsd:null,lifetimeUsd:null,at:0,pending:true};
 }
 
-/** Prices are USD per raw token unit. No ETH deposits or realized sales enter these totals. */
+/** Prices are USD per raw token unit. Untraded wallet tokens and ETH deposits
+ * are excluded. Transfers of a traded token still require reconciliation.
+ */
 export function markUnrealized(state:PnlState,prices:Record<string,number>,at:number,balances?:Record<string,string>) {
   let lifetime:number|null=0,day:number|null=0;
   const cutoff=at-86400000;
@@ -59,7 +69,8 @@ export function markUnrealized(state:PnlState,prices:Record<string,number>,at:nu
       else if(day!==null) day+=Number(piece.amount)*price-basis;
     }
   }
-  if(balances && Object.entries(balances).some(([t,a])=>BigInt(a)>0n && BigInt(state.lots[t]?.amount??'0')!==BigInt(a))) {lifetime=null;day=null;}
+  // Every open lot was checked above. Extra wallet tokens (even valuable or
+  // previously traded-but-closed ones) are deposits, not additional exposure.
   state.unrealized={at,dayUsd:day!==null&&Number.isFinite(day)?day:null,lifetimeUsd:lifetime!==null&&Number.isFinite(lifetime)?lifetime:null};
   // Realized sales use the same rolling reference as remaining exposure, not lifetime
   // purchase cost for positions that already existed at the start of the 24h window.

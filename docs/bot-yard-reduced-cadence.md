@@ -45,3 +45,17 @@ without a meaningful symbol and verified decimals. They do not display raw base
 units as balances or substitute abbreviated contract addresses as token names.
 Stored inventory and accounting remain intact; no asset is sold, burned, or
 transferred by this presentation filter. Identified Unicode tickers remain valid.
+
+## Trading P&L scope
+
+Unrealized P&L values only open lots established by audited bot trades. Untraded
+wallet tokens (airdrops, unsolicited deposits, unrelated reserves and residues
+of already closed positions) neither enter profit/loss nor trigger price lookup
+or missing-cost checks. Inventory remains separate and unchanged. A P&L-only
+balance read must never replace the complete wallet holdings snapshot.
+
+Actual purchases, including positions that have fallen below the trading dust
+threshold, retain their costs and losses. Missing prices, unknown historical
+purchase costs and unexplained balance changes in those real positions are
+still unknown, not zero. Excluding unrelated tokens does not repair incomplete
+historical realized cost basis or fabricate a rolling daily reference.

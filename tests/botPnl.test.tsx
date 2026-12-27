@@ -1,7 +1,7 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import { applyPnlFill, initialPnlState, loadPnlState, markUnrealized, pnlDisplay, tracedNativeDelta } from "../lib/trading-agents/pnl";
+import { applyPnlFill, initialPnlState, loadPnlState, markUnrealized, pnlDisplay, pnlValuationTokens, tracedNativeDelta } from "../lib/trading-agents/pnl";
 import { BotPnl } from "../components/BotPnl";
 import { BOT_PNL_REFERENCE_MAX_AGE_MS } from "../lib/trading-agents/cadence";
 vi.stubGlobal("React",React);
@@ -20,7 +20,7 @@ describe("realized bot trading P&L",()=>{
       const gift=sameToken?token:"0x2222222222222222222222222222222222222222";
       markUnrealized(state,{[token]:1,[gift]:1},now,{[token]:"100",[gift]:sameToken?"150":"50"});
       expect(state.lifetimeUsd).toBe(0);
-      expect(state.total).toMatchObject({dayUsd:null,lifetimeUsd:null});
+      expect(state.total).toMatchObject({dayUsd:sameToken?null:0,lifetimeUsd:sameToken?null:0});
       expect(state.lots[token]).toEqual({amount:"100",costUsd:100});
     }
   });
@@ -55,7 +55,7 @@ describe("realized bot trading P&L",()=>{
     const state=initialPnlState();
     applyPnlFill(state,{token,side:"sell",amount:"100",cashUsd:500,at:now-86400001});
     markUnrealized(state,{[token]:1},now,{[token]:'10'});
-    expect(pnlDisplay(JSON.stringify(state),now,now)).toMatchObject({dayUsd:null,lifetimeUsd:null});
+    expect(pnlDisplay(JSON.stringify(state),now,now)).toMatchObject({dayUsd:0,lifetimeUsd:null});
     applyPnlFill(state,{token,side:"buy",amount:"100",cashUsd:null,at:now-2000});
     applyPnlFill(state,{token,side:"sell",amount:"100",cashUsd:500,at:now-1000});
     markUnrealized(state,{},now);
@@ -112,5 +112,40 @@ describe("realized bot trading P&L",()=>{
     expect(html).not.toContain("Unrealized gains/losses");
     expect(renderToStaticMarkup(<BotPnl/>)).toContain("Calculating");
     expect(renderToStaticMarkup(<BotPnl pnl={{dayUsd:null,lifetimeUsd:null,at:now,pending:false}}/>)).toContain("Unavailable");
+  });
+});
+
+describe("untraded tokens do not contaminate trading P&L", () => {
+  const junk = "0x2222222222222222222222222222222222222222";
+  it.each([{}, { [junk]: 1000000 }])("ignores unrelated wallet tokens whether priced or unidentified: %j", extraPrices => {
+    const state = initialPnlState();
+    applyPnlFill(state, { token, side: "buy", amount: "100", cashUsd: 50, at: now - 1000 });
+    const balances = { [token]: "100", [junk]: "999999999999999999999999999999" };
+    markUnrealized(state, { [token]: 0.75, ...extraPrices }, now, balances);
+    expect(state.total).toMatchObject({ dayUsd: 25, lifetimeUsd: 25 });
+    expect(pnlValuationTokens(state)).toEqual([token]);
+    expect(balances[junk]).toBe("999999999999999999999999999999");
+    expect(state.lots[junk]).toBeUndefined();
+  });
+  it("keeps realized profits despite unrelated tokens and closed-position residues", () => {
+    const state = initialPnlState();
+    applyPnlFill(state, { token, side: "buy", amount: "100", cashUsd: 100, at: now - 5000 });
+    applyPnlFill(state, { token, side: "sell", amount: "100", cashUsd: 140, at: now - 1000 });
+    markUnrealized(state, {}, now, { [junk]: "1000000", [token]: "1" });
+    expect(state.total).toMatchObject({ dayUsd: 40, lifetimeUsd: 40 });
+    expect(pnlValuationTokens(state)).toEqual([]);
+  });
+  it("does not discard the cost or losses of a genuine purchased position now worth less than a cent", () => {
+    const state = initialPnlState();
+    applyPnlFill(state, { token, side: "buy", amount: "100", cashUsd: 100, at: now - 1000 });
+    markUnrealized(state, { [token]: 0.00001 }, now, { [token]: "100", [junk]: "1000000" });
+    expect(state.total?.lifetimeUsd).toBeCloseTo(-99.999);
+    expect(pnlValuationTokens(state)).toEqual([token]);
+  });
+  it("does not hide a real purchased position merely because its price is missing", () => {
+    const state = initialPnlState();
+    applyPnlFill(state, { token, side: "buy", amount: "100", cashUsd: 50, at: now - 1000 });
+    markUnrealized(state, {}, now, { [token]: "100", [junk]: "1000000" });
+    expect(state.total).toMatchObject({ dayUsd: null, lifetimeUsd: null });
   });
 });

@@ -44,6 +44,17 @@ it("does not count a large incoming ETH balance as realized or unrealized profit
   const args=(runMutation.mock.calls.at(-1) as unknown as [unknown,{stateJson:string}])[1];
   expect(JSON.parse(args.stateJson)).toMatchObject({lifetimeUsd:0,total:{dayUsd:0,lifetimeUsd:0},lots:{}});
 });
+
+it('does not scan or price a flat portfolio even if unrelated wallet tokens exist',async()=>{
+  enable(); const fetch=vi.fn();vi.stubGlobal('fetch',fetch);
+  const runMutation=vi.fn(async(ref:Parameters<typeof getFunctionName>[0])=>getFunctionName(ref).endsWith(':lease')?{id:'agent',walletAddress:'0x1111111111111111111111111111111111111111',holdingTokens:['0x2222222222222222222222222222222222222222'],stateJson:JSON.stringify(initialPnlState()),jobs:[]}:true);
+  await invoke(tick,{runMutation},{});
+  const args=(runMutation.mock.calls.at(-1) as unknown as [unknown,{stateJson:string;pending:boolean}])[1];
+  expect(JSON.parse(args.stateJson).total).toMatchObject({dayUsd:0,lifetimeUsd:0});
+  expect(args.pending).toBe(false);
+  expect(fetch).not.toHaveBeenCalled();
+  expect(geckoSharedFetch).not.toHaveBeenCalled();
+});
 function context(jobs:unknown[],stateJson?:string){
   const runMutation=vi.fn(async (ref:Parameters<typeof getFunctionName>[0])=>getFunctionName(ref).endsWith(":lease")?{id:"agent",jobs,stateJson}:true);
   return {runMutation,runQuery:vi.fn(async()=>2000)};
@@ -84,7 +95,7 @@ it("rejects stale accounting commits so overlapping retries cannot double-count"
   expect(await invoke(save,{db:{get:async()=>({pnlStateJson:"newer"}),patch}},{agentId:"agent",expected:"older",stateJson:JSON.stringify(initialPnlState()),pending:false})).toBe(false);
   expect(patch).not.toHaveBeenCalled();
 });
-it('prices new holdings even while an execution is pending accounting',async()=>{
+it('does not price untracked wallet holdings while an execution is pending accounting',async()=>{
   enable(); const token='0x39dbed3a2bd333467115de45665cc57f813c4571',now=Date.now();
   vi.stubGlobal('fetch',vi.fn(async()=>({ok:true,json:async()=>({complete:true,observedAt:now,tokens:[{token,amount:'100'}]})})));
   vi.mocked(geckoSharedFetch).mockResolvedValue(new Response(JSON.stringify({data:[{attributes:{address:token,decimals:0,price_usd:'0.6'}}]})));
@@ -92,8 +103,9 @@ it('prices new holdings even while an execution is pending accounting',async()=>
   await invoke(tick,{runMutation},{});
   const args=(runMutation.mock.calls.at(-1) as unknown as [unknown,{stateJson:string;pending:boolean}])[1];
   expect(args.pending).toBe(true);
-  expect(JSON.parse(args.stateJson).marks.at(-1).prices[token]).toBe(0.6);
+  expect(JSON.parse(args.stateJson).marks.at(-1).prices[token]).toBeUndefined();
   expect(JSON.parse(args.stateJson).lots).toEqual({});
+  expect(geckoSharedFetch).not.toHaveBeenCalled();
 });
 it('refreshes unrealized values without a new trade or signing request',async()=>{
   enable(); const token='0x1111111111111111111111111111111111111111',now=Date.now();
@@ -108,4 +120,24 @@ it('refreshes unrealized values without a new trade or signing request',async()=
   expect(JSON.parse(args.stateJson).unrealized).toMatchObject({dayUsd:10,lifetimeUsd:10});
   expect(fetch).toHaveBeenCalledTimes(1);
   expect(fetch).toHaveBeenCalledWith(expect.objectContaining({pathname:'/api/wallet-signer/v1/agents/live-balances'}),expect.anything());
+});
+
+it('does not request junk balances or prices and never replaces full wallet inventory with a PNL-only snapshot',async()=>{
+  enable(); const now=Date.now(),token='0x1111111111111111111111111111111111111111',junk='0x2222222222222222222222222222222222222222';
+  const state=initialPnlState();
+  state.lots[token]={amount:'100',costUsd:20};
+  state.open=[{token,amount:'100',costUsd:20,at:now-1000}];
+  const fetch=vi.fn(async()=>({ok:true,json:async()=>({cashWei:'1000',complete:true,observedAt:now,tokens:[{token,amount:'100'},{token:junk,amount:'1000000000000000000000000000'}]})}));
+  vi.stubGlobal('fetch',fetch);
+  vi.mocked(geckoSharedFetch).mockResolvedValue(new Response(JSON.stringify({data:[{attributes:{address:token,decimals:0,price_usd:'0.3'}}]}),{headers:{'x-market-observed-at':String(now)}}));
+  const runMutation=vi.fn(async(ref:Parameters<typeof getFunctionName>[0])=>getFunctionName(ref).endsWith(':lease')?{id:'agent',walletAddress:token,holdingTokens:[token,junk],stateJson:JSON.stringify(state),jobs:[]}:true);
+  await invoke(tick,{runMutation},{});
+  const args=(runMutation.mock.calls.at(-1) as unknown as [unknown,{stateJson:string;pending:boolean}])[1];
+  expect(JSON.parse(args.stateJson).total).toMatchObject({dayUsd:10,lifetimeUsd:10});
+  expect(args.pending).toBe(false);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const request=vi.mocked(fetch).mock.calls[0] as unknown as [URL,{body:string}];
+  expect(JSON.parse(request[1].body).tokens).toEqual([token]);
+  expect(vi.mocked(geckoSharedFetch).mock.calls[0][0]).not.toContain(junk);
+  expect(runMutation.mock.calls.map(c=>getFunctionName(c[0]))).toEqual(['tradingAgentPnl:lease','tradingAgentPnl:save']);
 });
