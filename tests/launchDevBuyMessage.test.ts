@@ -18,5 +18,5 @@ it("does not claim a requested dev buy succeeded without confirmed output", asyn
 
 it("keeps ordinary launches unchanged", async () => {
   expect(await transactionMessage({ kind: "launch", launchMode: "pons", name: "Example", symbol: "EXAMPLE" }, hash, token))
-    .toContain("Launched Example (EXAMPLE) on Pons V2! 🚀");
+    .toContain("Launched Example (EXAMPLE) on Pons! 🚀");
 });

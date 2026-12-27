@@ -340,7 +340,7 @@ export function commandSummary(command: WalletCommand) {
       : command.feeRecipient
         ? `, with creator fees assigned${command.feeRecipient.startsWith("@") ? ` to ${command.feeRecipient}` : " to the selected wallet"}`
         : "";
-    return `Launched ${command.name} (${command.symbol}) on Pons V2${pair}${fees}! 🚀`;
+    return `Launched ${command.name} (${command.symbol}) on Pons${pair}${fees}! 🚀`;
   }
   return "Transaction submitted!";
 }
