@@ -121,6 +121,32 @@ async function queueRefresh(ctx: MutationCtx): Promise<{ status: string }> {
 
 export const requestRefresh = internalMutation({ args: {}, handler: queueRefresh });
 
+// Apply a shorter cadence to already-scheduled healthy checkpoints. Preserve
+// backfill/provider-error delays, frozen history, imports and active leases.
+export const applyRefreshCadence = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    const state = await workerState(ctx);
+    if (state?.importManifestId) return {advanced:0,status:"import_active"};
+    const checkpoints = await ctx.db.query("tokenLifetimeVolumes").collect();
+    let advanced = 0;
+    for (const row of checkpoints) {
+      if (!row.enabled || row.frozen || row.lastError || row.lastSuccessAt === undefined) continue;
+      const interval = row.backfillComplete ? LIFETIME_VOLUME_REFRESH_MS : LIFETIME_VOLUME_BACKFILL_MS;
+      const due = row.lastSuccessAt + interval;
+      if (row.nextCheckAt > due) {
+        await ctx.db.patch(row._id, {nextCheckAt: due, updatedAt: Date.now()});
+        advanced++;
+      }
+    }
+    // Let the first worker discover under the new catalog cadence. Import and
+    // lease fencing are still enforced by beginBatch, never bypassed here.
+    if (state && !state.importManifestId && !(state.leaseUntil && state.leaseUntil > Date.now()))
+      await ctx.db.patch(state._id, {discoveryAt: undefined});
+    return {advanced, ...(await queueRefresh(ctx))};
+  },
+});
+
 export const beginBatch = internalMutation({
   args: { generation: v.number() },
   handler: async (ctx, { generation }): Promise<{ leaseToken: string; leaseUntil: number; discover: boolean } | null> => {

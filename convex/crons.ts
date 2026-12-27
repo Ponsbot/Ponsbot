@@ -24,7 +24,7 @@ crons.interval("monitor recent token graduations", background(1), internal.gradu
 crons.interval("maintain registry migrations", { hours: 1 }, internal.registry.ensureInitialized);
 crons.interval("refresh public platform statistics", background(60), internal.site.refreshPlatformStatsCache);
 crons.interval("value creator fees at historical ETH prices", background(60), internal.creatorFeeHistory.refresh);
-crons.interval("refresh lifetime trading volume", background(180), internal.lifetimeVolume.requestRefresh);
+crons.interval("refresh lifetime trading volume", background(90), internal.lifetimeVolume.requestRefresh);
 crons.interval("clean market viewer rate limits", { hours: 1 }, internal.site.cleanupMarketViewerRateLimits);
 crons.interval("clean expired website market cache", { hours: 1 }, internal.marketData.cleanup);
 crons.interval("reconcile CoinGecko account usage", { hours: 24 }, internal.marketData.syncCoinGeckoUsage);

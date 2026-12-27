@@ -383,6 +383,8 @@ export default defineSchema({
     deploymentSettledAt: v.optional(v.number()),
     enrollmentTransactionHash: v.optional(v.string()),
     enrollmentAttempts: v.optional(v.number()),
+    enrollmentPreparationFailures: v.optional(v.number()),
+    creatorLayerPreparationFailures: v.optional(v.number()),
     enrollmentVerificationAttempts: v.optional(v.number()),
     nextEnrollmentAttemptAt: v.optional(v.number()),
     enrollmentDiagnosticCode: v.optional(v.string()),

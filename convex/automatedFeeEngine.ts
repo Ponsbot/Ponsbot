@@ -1,4 +1,5 @@
 import { v } from "convex/values";
+import { feePreparationRetry } from "../lib/fee-enrollment-retry";
 import { isPonsV3Factory } from "../lib/pons-v3";
 import { redactSignerDiagnostic } from "../lib/signer-diagnostics";
 import { retryFeeInspection } from "../lib/fee-inspection-retry";
@@ -1062,6 +1063,7 @@ export const persistPreparedVaultDeployment = internalMutation({
       deploymentPreparedAt: args.preparedAt,
       enrollmentTransactionHash: program.enrollmentSource === "new_launch" ? args.enrollmentTransactionHash : undefined,
       enrollmentAttempts: (program.enrollmentAttempts ?? 0) + 1,
+      enrollmentPreparationFailures: 0,
       nextEnrollmentAttemptAt: args.preparedAt,
       enrollmentDiagnosticCode: undefined,
       enrollmentDiagnosticDetail: undefined,
@@ -1095,6 +1097,7 @@ export const deferVaultEnrollment = internalMutation({
   handler: async (ctx, args) => {
     const program = await ctx.db.get(args.programId);
     if (!program || (program.status !== "prepared" && program.status !== "manual_review")) return;
+    if (program.status === "manual_review" && !args.manualReview) return;
     await ctx.db.patch(program._id, {
       status: args.manualReview ? "manual_review" : "prepared",
       nextEnrollmentAttemptAt: args.manualReview ? undefined : args.nextAttemptAt,
@@ -1107,6 +1110,34 @@ export const deferVaultEnrollment = internalMutation({
         deploymentConfirmedAt: undefined, deploymentSettledAt: undefined,
       } : {}),
       updatedAt: Date.now(),
+    });
+  },
+});
+
+// Failed signer preparation used to leave enrollmentAttempts unchanged, so a
+// permanent pre-sign error could bypass its cap forever. Count failures
+// separately and atomically. Never abandon receipt reconciliation for a
+// transaction that might already have been signed or broadcast.
+export const recordVaultPreparationFailure = internalMutation({
+  args: { programId: v.id("automatedFeePrograms"), diagnosticDetail: v.string(), phase: v.optional(v.literal("creator_layer")) },
+  handler: async (ctx, {programId, diagnosticDetail, phase}) => {
+    const program = await ctx.db.get(programId);
+    if (!program || program.status !== "prepared" || program.operatorDisabledAt) return;
+    const layer = phase === "creator_layer";
+    if (layer ? program.creatorBurnLayerDeploymentTransactionHash || program.creatorBurnLayerDeploymentSignedTransaction
+      : program.deploymentTransactionHash || program.deploymentSignedTransaction) {
+      await ctx.db.patch(programId, { nextEnrollmentAttemptAt: Date.now() + 60_000,
+        enrollmentDiagnosticCode: "ENROLLMENT_RECONCILIATION_FAILED",
+        enrollmentDiagnosticDetail: diagnosticDetail.slice(0,500), updatedAt: Date.now() });
+      return;
+    }
+    const retry = feePreparationRetry((layer ? program.creatorLayerPreparationFailures : program.enrollmentPreparationFailures) ?? 0, diagnosticDetail);
+    await ctx.db.patch(programId, {
+      ...(layer ? {creatorLayerPreparationFailures:retry.failures} : {enrollmentPreparationFailures:retry.failures}),
+      status: retry.manualReview ? "manual_review" : "prepared",
+      nextEnrollmentAttemptAt: retry.manualReview ? undefined : Date.now() + retry.delayMs,
+      enrollmentDiagnosticCode: retry.diagnosticCode,
+      enrollmentDiagnosticDetail: diagnosticDetail.slice(0,500), updatedAt: Date.now(),
     });
   },
 });
@@ -1199,6 +1230,7 @@ export const persistPreparedCreatorLayerDeployment = internalMutation({
       creatorBurnLayerDeploymentTransactionHash: args.transactionHash,
       creatorBurnLayerDeploymentSignedTransaction: args.signedTransaction,
       creatorBurnLayerDeploymentTransactionNonce: args.transactionNonce,
+      creatorLayerPreparationFailures: 0,
       updatedAt: args.preparedAt,
     });
   },
@@ -1226,6 +1258,8 @@ export const markCreatorLayerConfirmed = internalMutation({
 export const deployPreparedNewLaunchLayer = internalAction({
   args: { programId: v.id("automatedFeePrograms") },
   handler: async (ctx, { programId }): Promise<void> => {
+    const initial = await ctx.runQuery(internal.automatedFeeEngine.enrollmentProgramStatus, {programId});
+    if (!initial || initial.status !== "prepared" || initial.operatorDisabledAt) return;
     const leaseId = crypto.randomUUID();
     if (!(await ctx.runMutation(internal.automatedFeeEngine.acquireDeploymentLease, { programId, leaseId }))) {
       // Another primary/layer callback may still own the shared admin nonce.
@@ -1236,7 +1270,7 @@ export const deployPreparedNewLaunchLayer = internalAction({
     }
     try {
     const program = await ctx.runQuery(internal.automatedFeeEngine.enrollmentProgramStatus, { programId });
-    if (!program || program.status !== "prepared" || program.programVersion !== 2
+    if (!program || program.status !== "prepared" || program.operatorDisabledAt || program.programVersion !== 2
       || !program.deploymentConfirmedAt || !program.creatorBurnLayerAddress || !program.creatorBurnOwnerAddress
       || program.creatorBurnBps === undefined || !program.creatorBurnLayerSalt || !program.deploymentTransactionHash) return;
     const request = {
@@ -1280,9 +1314,8 @@ export const deployPreparedNewLaunchLayer = internalAction({
         });
       }
     } catch (error) {
-      await ctx.runMutation(internal.automatedFeeEngine.deferVaultEnrollment, {
-        programId, nextAttemptAt: Date.now() + 60_000, diagnosticCode: "CREATOR_LAYER_DEPLOYMENT_FAILED",
-        diagnosticDetail: error instanceof Error ? error.message : String(error),
+      await ctx.runMutation(internal.automatedFeeEngine.recordVaultPreparationFailure, {
+        programId, phase:"creator_layer", diagnosticDetail: error instanceof Error ? error.message : String(error),
       });
     }
     } finally {
@@ -1303,8 +1336,7 @@ export const deployPreparedEnrollment = internalAction({
     const context = await ctx.runQuery(internal.automatedFeeEngine.enrollmentContext, { programId });
     const program = context.program;
     const launch = context.launch;
-    if (!program || program.status !== "prepared" || !launch?.poolAddress || !launch.transactionHash) return;
-    assertEnrollmentRecoveryReady();
+    if (!program || program.status !== "prepared" || program.operatorDisabledAt || !launch?.poolAddress || !launch.transactionHash) return;
     const attempts = program.enrollmentAttempts ?? 0;
     if (attempts >= 8 && !program.deploymentTransactionHash) {
       await ctx.runMutation(internal.automatedFeeEngine.deferVaultEnrollment, {
@@ -1314,6 +1346,7 @@ export const deployPreparedEnrollment = internalAction({
       return;
     }
     try {
+      assertEnrollmentRecoveryReady();
       let transactionHash = program.deploymentTransactionHash;
       let signedTransaction = program.deploymentSignedTransaction;
       let transactionNonce = program.deploymentTransactionNonce;
@@ -1334,7 +1367,7 @@ export const deployPreparedEnrollment = internalAction({
           feeEscrow: prediction.feeEscrow, ponsbot: process.env.PONSBOT_TOKEN_ADDRESS?.trim() || PONSBOT_BURN_TOKEN,
           controller: program.programVersion === 2 ? program.creatorBurnLayerAddress : program.controllerAddress,
           beneficiary: program.programVersion === 2 ? program.creatorBurnLayerAddress : program.beneficiaryAddress,
-          feeControl: process.env.AUTOMATED_FEE_CONTROL_ADDRESS, distributionMode: "wallet",
+          feeControl: isPonsV3Factory(ponsFactoryAddress) ? process.env.PONS_V3_AUTOMATED_FEE_CONTROL_ADDRESS : process.env.AUTOMATED_FEE_CONTROL_ADDRESS, distributionMode: "wallet",
           enrollmentSource: program.enrollmentSource,
         }, 60_000);
         if (normalizedAddress(prepared.predictedVault) !== program.normalizedVaultAddress) throw new Error("automated fee prepared vault mismatch");
@@ -1383,12 +1416,8 @@ export const deployPreparedEnrollment = internalAction({
         });
       }
     } catch (error) {
-      const persisted = await ctx.runQuery(internal.automatedFeeEngine.enrollmentProgramStatus, { programId });
-      await ctx.runMutation(internal.automatedFeeEngine.deferVaultEnrollment, {
-        programId, nextAttemptAt: Date.now() + Math.min(15 * 60_000, 30_000 * 2 ** Math.min(attempts, 5)),
-        diagnosticCode: "ENROLLMENT_EXECUTION_FAILED",
-        diagnosticDetail: error instanceof Error ? error.message : String(error),
-        manualReview: !persisted?.deploymentTransactionHash && attempts + 1 >= 8,
+      await ctx.runMutation(internal.automatedFeeEngine.recordVaultPreparationFailure, {
+        programId, diagnosticDetail: error instanceof Error ? error.message : String(error),
       });
     }
     } finally {
@@ -1522,7 +1551,7 @@ export const duePreparedEnrollments = internalQuery({
       .take(10);
     const unsigned = await ctx.db.query("automatedFeePrograms")
       .withIndex("by_status_next_enrollment", q => q.eq("status", "prepared").gt("nextEnrollmentAttemptAt", 0).lte("nextEnrollmentAttemptAt", now))
-      .filter(q => q.and(q.neq(q.field("privateTest"), true), q.eq(q.field("deploymentTransactionHash"), undefined)))
+      .filter(q => q.and(q.neq(q.field("privateTest"), true), q.eq(q.field("operatorDisabledAt"), undefined), q.eq(q.field("deploymentTransactionHash"), undefined)))
       .take(10 - submitted.length);
     return [...submitted, ...unsigned];
   },

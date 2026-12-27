@@ -3,11 +3,11 @@ import { backgroundInterval } from "./background-cadence";
 
 export const HOUR_MS = 60 * 60_000;
 // Lifetime volume is a cumulative statistic, not a live trading surface. A
-// twenty-hour cadence and adaptive recent pages keep it accurate without making a
+// ten-hour cadence and adaptive recent pages keep it accurate without making a
 // full OHLCV request for every source every hour.
-export const LIFETIME_VOLUME_REFRESH_MS = backgroundInterval(6 * HOUR_MS);
-export const LIFETIME_VOLUME_DISCOVERY_MS = backgroundInterval(6 * HOUR_MS);
-export const LIFETIME_VOLUME_BACKFILL_MS = backgroundInterval(30 * 60_000);
+export const LIFETIME_VOLUME_REFRESH_MS = backgroundInterval(3 * HOUR_MS);
+export const LIFETIME_VOLUME_DISCOVERY_MS = backgroundInterval(3 * HOUR_MS);
+export const LIFETIME_VOLUME_BACKFILL_MS = backgroundInterval(15 * 60_000);
 export const LIFETIME_VOLUME_RECENT_CANDLE_LIMIT = 8;
 export const LIFETIME_VOLUME_HISTORICAL_CANDLE_LIMIT = 1_000;
 export const LIFETIME_VOLUME_BATCH_LIMIT = 12;

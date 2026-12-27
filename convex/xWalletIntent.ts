@@ -1,4 +1,5 @@
 import { tokenPattern } from "../lib/token-pattern";
+import { launchRequestText, unquotedLaunchMatches } from "../lib/launch-request-authority";
 import { hasDirectUsdAmount, walletAmountUnitsMatchText } from "../lib/explicit-usd-amount";
 import { isStructuredOutputAvailabilityError, openRouter } from "./llm";
 import { trailingLaunchBuy, ethDenominatedTokenAmount, extractGroundedLaunchName, extractGroundedPairToken, identifierAppearsAsKnownLaunchPair, identifierAppearsAsKnownRwa, knownLaunchPairTicker, knownRwaTicker, normalizeLaunchFeeOptions, parseTopFiveBuyCommand, parseWalletCommand, sharedLaunchNameAndTicker, tickerFromLaunchName, validateStructuredWalletCommand, type WalletCommand } from "./walletCommands";
@@ -96,7 +97,7 @@ function explicitAuthority(text: string, command: WalletCommand) {
     || /\b(?:claim|collect)\s+everything(?:\s+(?:available|i\s+can\s+claim|i\s+can))?(?:\s+for\s+me)?\b/i.test(text);
   if (command.kind === "reassign_fees") return parseWalletCommand(text).kind === "reassign_fees";
   if (command.kind === "upgrade_fees") return parseWalletCommand(text).kind === "upgrade_fees";
-  if (command.kind === "launch") return !isResumeReply(text) && /\b(?:launch|deploy|create|make|new\s+token|token\s+request|need\s+(?:a\s+)?(?:coin|launch|token\s+deployed))\b/i.test(withoutQuotedContent(text));
+  if (command.kind === "launch") return Boolean(launchRequestText(text));
   return true;
 }
 
@@ -228,9 +229,9 @@ function commandRolesMatchText(text: string, command: WalletCommand) {
 }
 
 function hasMultipleLaunchSpecifications(text: string) {
-  const symbols = [...text.matchAll(tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\b/gi))]
+  const symbols = unquotedLaunchMatches(text, tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\b/gi))
     .map((match) => match[1].toUpperCase());
-  const names = [...text.matchAll(/\b(?:(?:full|token)\s+name|name)\s*(?:is|=|:)?\s*(?:["\u201c]([^"\u201d]+)["\u201d]|['\u2018]([^'\u2019]+)['\u2019]|([^,;|\n]+))/gi)]
+  const names = unquotedLaunchMatches(text,/\b(?:(?:full|token)\s+name|name)\s*(?:is|=|:)?\s*(?:["\u201c]([^"\u201d]+)["\u201d]|['\u2018]([^'\u2019]+)['\u2019]|([^,;|\n]+))/gi)
     .map((match) => (match[1] || match[2] || match[3] || "").trim().toLowerCase());
   return new Set(symbols).size > 1 || new Set(names.filter(Boolean)).size > 1;
 }
@@ -474,6 +475,11 @@ Ignore conversational framing and politeness outside the operative request. A tr
 }
 
 export function validateExtractedCommand(value: unknown, operation: WalletOperation, text: string): WalletCommand | null {
+  if (operation === "launch") {
+    const directive = launchRequestText(text);
+    if (!directive) return null;
+    text = directive;
+  }
   if (operation === "launch") text = stripDirectLaunchImageInstruction(text);
   if (operation === "buy" && /\bbuy(?:\s*back)?\b/i.test(text) && /\b(?:destroy|incinerate)\b/i.test(text) && !/\bburn\b/i.test(text)) return null;
   if (operation === "launch" && hasMultipleLaunchSpecifications(text)) return null;
@@ -492,7 +498,7 @@ export function validateExtractedCommand(value: unknown, operation: WalletOperat
       item.symbol = sharedNameTicker.symbol;
     }
     if (/\bno\s+description\s+(?:needed|required)\b/i.test(text)) delete item.description;
-    const explicitSymbol = text.match(tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))?.[1];
+    const explicitSymbol = unquotedLaunchMatches(text, tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))[0]?.[1];
     if (explicitSymbol && !sharedNameTicker) item.symbol = explicitSymbol.toUpperCase();
     const labeledWebsite = text.match(/\b(?:website|site)\s*(?:is|=|:)?\s*((?:https?:\/\/)?(?:www\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}(?:\/[^\s,;]*)?)/i)?.[1];
     const labeledXHandle = text.match(/\b(?:x|twitter)\s*(?:is|=|:)?\s*@([a-zA-Z0-9_]{1,15})\b/i)?.[1];
@@ -705,17 +711,12 @@ function hasNonExecutableFraming(text: string) {
 export function isPromotionalLaunchReference(text: string) {
   const unquoted = withoutQuotedContent(text);
   if (!/\b(?:launch|launched|launching)\b/i.test(unquoted)) return false;
-  const withoutBotMentions = unquoted.replace(/@ponsbot(?:family)?\b/gi, " ").trim();
   // A real launch instruction may be one sentence inside a much longer post.
   // Look for a command at a natural sentence/line boundary or immediately
   // after the bot mention rather than requiring the entire post to begin with
   // it. The target grammar keeps narrative uses such as "the best way to
   // launch a project" from becoming executable authority.
-  const boundedDirective = tokenPattern(/(?:^|[\n.!?;])\s*(?:(?:hey|hi|yo|gm|please)\b[\s,:!-]*)*(?:@ponsbot(?:family)?\b[\s,:!-]*)*(?:please\s+)?(?:launch|deploy|create|make)\s+(?:(?:me|my|a|an|new|the)\s+){0,3}(?:(?:token|coin)\b|["“'‘]?[A-Za-z0-9][A-Za-z0-9 _.'’“-]{0,60}["”'’]?\s+(?:ticker|symbol|\$[A-Za-z]))/i).test(unquoted);
-  const explicitDirective = /^(?:(?:hey|hi|yo|gm|please)\b[\s,:!-]*)*(?:(?:pons\s+)?(?:launch|deploy|create|make)\b|(?:i\s+(?:want|wanna|would\s+like)|we\s+(?:want|would\s+like)|need\s+you|can\s+you|could\s+you|would\s+you|please)\b[\s\S]{0,24}\b(?:launch|deploy|create|make)\b)/i.test(withoutBotMentions)
-    || /\b(?:please\s+(?:launch|deploy|create|make)|(?:can|could|would)\s+you\s+(?:launch|deploy|create|make))\b/i.test(unquoted)
-    || /\b(?:launch|deploy|create|make)\s+(?:me\s+|a\s+|my\s+)?(?:new\s+)?(?:token|coin)\b/i.test(unquoted);
-  if (explicitDirective || boundedDirective) return false;
+  if (launchRequestText(text)) return false;
 
   // Plural feature copy ("trade + launch tokens straight from the timeline")
   // describes what the product does, not a particular token to create. Require
@@ -729,11 +730,12 @@ export function isPromotionalLaunchReference(text: string) {
   // contain the verb "launch" without asking the bot to launch anything now.
   // Require both descriptive grammar and corroborating promotional wording so
   // ordinary imperatives and first-person launch requests remain executable.
-  const capabilityNarration = /\b(?:can|could|lets?\s+(?:you|users?|people)|allows?\s+(?:you|users?|people)|is\s+able\s+to)\s+(?:also\s+)?launch\b/i.test(unquoted);
+  const capabilityNarration = /\b(?:can|could|lets?\s+(?:you|users?|people)|letting\s+(?:you|users?|people)|allows?\s+(?:you|users?|people)|is\s+able\s+to)\s+(?:also\s+)?launch\b/i.test(unquoted);
   const capabilityPromotionSignals = [
     /\bcheck\s+(?:it|this|them)\s+out\b/i,
     /\bbasically\b/i,
     /\bintegration\b/i,
+    /\blaunch\s+api\b|\bintegrated\b|\bsponsor(?:s|ship)?\b|\bpreloading?\b/i,
     /\b(?:feature|functionality|platform|service)s?\b/i,
     /\bwith\s+(?:the\s+)?(?:bot|@ponsbot(?:family)?)\b/i,
     /\bas\s+well\b/i,

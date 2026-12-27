@@ -8,6 +8,7 @@ import { stripDirectLaunchImageInstruction } from "../lib/x-launch-image-policy"
 import { walletAmountUnitsMatchText, EXPLICIT_USD_MESSAGE } from "../lib/explicit-usd-amount";
 import { PONS_PAIR_CATALOG } from "../lib/pair-catalog";
 import { isResumeReply } from "../lib/x-direct-post-policy";
+import { launchRequestText, maskQuotedLaunchText, unquotedLaunchMatches } from "../lib/launch-request-authority";
 
 export type AmountUnit = "eth" | "usd" | "token" | "percent";
 
@@ -453,6 +454,10 @@ function quotedField(text: string, label: string, maxLength: number) {
 }
 
 export function extractGroundedLaunchName(text: string) {
+  text = launchRequestText(text) || text;
+  const unquotedNameText = maskQuotedLaunchText(text);
+  text = text.replace(/\b(ticker|symbol)\s+(?:called|named)\b/gi,
+    (full: string, label: string, offset: number) => unquotedNameText.slice(offset, offset + full.length) === full ? label : full);
   const trailingBuy = trailingLaunchBuy(text);
   if (trailingBuy) text = text.slice(0, trailingBuy.index).trim().replace(/[,;]+$/, "");
   const quoted = text.match(/\b(?:(?:full|token)\s+name|name|called|named)\s*(?:is|=|:)?\s*["\u201c]([^"\u201d]{1,48})["\u201d]/i)?.[1]
@@ -474,8 +479,10 @@ export function extractGroundedLaunchName(text: string) {
   // The boundary after `name` is essential: without it, the `name` branch can
   // consume only the first four letters of `named`, leaving the trailing `d`
   // attached to the actual value (for example, `d Tesladog`).
-  const labeled = text.match(/\b(?:(?:full|token)\s+name|name)\b\s*(?:is|=|:)?\s+([^,;|/]{1,48}?)(?=\s*(?:[.,;|/]|(?:and\s+the\s+)?(?:with\s+)?(?:ticker|symbol|pair)\b|assign\s+fees\s+to\b|holder\s+fee\s+sharing\b|share\s+with\s+holders\b|$))/i)?.[1];
-  const named = text.match(/\b(?:called|named|call\s+it)\s+([^,;|/]{1,48}?)(?=\s*(?:[,;|/]|(?:(?:with|and)\s+(?:(?:a|the)\s+)?)?(?:ticker|symbol)\b|using\b|dev\s*buy\b|website\b|site\b|description\b|desc\b|assign\s+fees\s+to\b|holder\s+fee\s+sharing\b|share\s+with\s+holders\b|$))/i)?.[1];
+  const labeled = text.match(/\b(?:(?:full|token)\s+name|name)\b\s*(?:is|=|:)?\s+([^,;|/]{1,48}?)(?=\s*(?:[.,;|/]|(?:(?:with|and)\s+(?:(?:a|the)\s+)?)?(?:ticker|symbol|pair)\b|assign\s+fees\s+to\b|holder\s+fee\s+sharing\b|share\s+with\s+holders\b|$))/i)?.[1];
+  const namedMatch = text.match(/\b(?:called|named|call\s+it)\s+([^,;|/]{1,48}?)(?=\s*(?:[,;|/]|(?:(?:with|and)\s+(?:(?:a|the)\s+)?)?(?:ticker|symbol)\b|using\b|dev\s*buy\b|website\b|site\b|description\b|desc\b|assign\s+fees\s+to\b|holder\s+fee\s+sharing\b|share\s+with\s+holders\b|$))/i);
+  // "ticker called SNTC" labels the ticker, not a token named SNTC.
+  const named = namedMatch && !/\b(?:ticker|symbol)\s*$/i.test(text.slice(0, namedMatch.index)) ? namedMatch[1] : undefined;
   // A ticker immediately after launch syntax is also the name when no name
   // was supplied. Anchor to the launch clause, never a pair or social field.
   const tickerOnlyPrefix = text.match(/\b(?:launch|create|deploy|make)\s+(?:(?:me|my)\s+)?(?:(?:a|the)\s+)?(?:new\s+)?(?:(?:token|coin)\b[\s,:]*)?(?:with\s+)?(?:ticker|symbol)\b\s*(?:(?:should|will)\s+be\b|is\b|=|:)?\s*/i);
@@ -487,7 +494,7 @@ export function extractGroundedLaunchName(text: string) {
   }
   const cashtagOnly = text.match(tokenPattern(/\b(?:launch|create|deploy)\s+(?:(?:me|my)\s+)?(?:(?:a|the)\s+)?(?:new\s+)?(?:(?:token|coin)\b[\s,:]*)?\$([a-zA-Z][a-zA-Z0-9]{0,15})\b/i))?.[1];
   if (cashtagOnly && !quoted && !labeled && !named && !/\b(?:ticker|symbol)\b/i.test(text)) return cleanSymbol(cashtagOnly);
-  const prefixed = text.match(tokenPattern(/\b(?:launch|create|deploy)\s+(?:(?:me|my)\s+)?(?:a\s+)?(?:new\s+)?(?:(?:token|coin)\s*:?)?\s*([^,;|]{1,48}?)(?=\s+\$[A-Z][A-Z0-9]{0,11}\b|\s+(?:with\s+)?(?:ticker|symbol)\b|\s+(?:and\s+)?paired?\s+(?:(?:it\s+)?with|against)\b|\s+(?:and\s+)?pair\s+(?:it\s+)?with\b|\s+with\s+\$?[A-Z][A-Z0-9]{0,11}\s+as\s+(?:the\s+)?(?:ticker|symbol)\b|\s+assign\s+fees\s+to\b|\s+holder\s+fee\s+sharing\b|\s+share\s+with\s+holders\b|\s*\(\s*\$?[A-Z][A-Z0-9]{0,11}\s*\)|\s*[,;|]|$)/i))?.[1];
+  const prefixed = text.match(tokenPattern(/\b(?:launch|create|deploy)\s+(?:(?:me|my)\s+)?(?:a\s+)?(?:new\s+)?(?:(?:token|coin)\s*:?)?\s*([^,;|]{1,48}?)(?=\s+\$[A-Z][A-Z0-9]{0,11}\b|\s+(?:(?:with|and)\s+(?:(?:a|the)\s+)?)?(?:ticker|symbol)\b|\s+(?:and\s+)?paired?\s+(?:(?:it\s+)?with|against)\b|\s+(?:and\s+)?pair\s+(?:it\s+)?with\b|\s+with\s+\$?[A-Z][A-Z0-9]{0,11}\s+as\s+(?:the\s+)?(?:ticker|symbol)\b|\s+assign\s+fees\s+to\b|\s+holder\s+fee\s+sharing\b|\s+share\s+with\s+holders\b|\s*\(\s*\$?[A-Z][A-Z0-9]{0,11}\s*\)|\s*[,;|]|$)/i))?.[1];
   // A trailing bracketed ticker is a separate field, not part of an unquoted
   // name. Preserve explicitly quoted names, including their parentheses.
   const nameValue = quoted || (labeled || named || prefixed || "")
@@ -539,6 +546,9 @@ function parseLaunch(text: string): WalletCommand | null {
   text = stripDirectLaunchImageInstruction(text);
   if (isResumeReply(text) && /\b(?:launch|deploy)\b/i.test(text))
     return { kind: "unknown", reason: "Reply to the saved funding message to resume that launch, or provide a token name and ticker for a new launch." };
+  const directive = launchRequestText(text);
+  if (!directive) return null;
+  text = directive;
   if (/\b(?:claim|collect|withdraw)\b[\s\S]*\b(?:fees?|revenue|rewards?)\b/i.test(text)) return null;
   // Wallet provisioning language must never be promoted into a token launch
   // merely because "create" is also a valid launch verb.
@@ -555,7 +565,7 @@ function parseLaunch(text: string): WalletCommand | null {
   const explicitPairToken = extractGroundedPairToken(text);
   const genericCashtag = [...text.matchAll(tokenPattern(/\$([a-zA-Z][a-zA-Z0-9]{0,15})\b/g))]
     .map((match) => match[1]).find((symbol) => symbol.toLowerCase() !== explicitPairToken?.toLowerCase());
-  const symbolMatch = text.match(tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([a-zA-Z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))
+  const symbolMatch = unquotedLaunchMatches(text,tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([a-zA-Z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))[0]
     || text.match(tokenPattern(/\$?([a-zA-Z][a-zA-Z0-9]{0,15})\s+(?:as|for)\s+(?:the\s+)?(?:ticker|symbol)\b/i))
     || text.match(tokenPattern(/\(\s*\$?([a-zA-Z][a-zA-Z0-9]{0,15})\s*\)/))
     || text.match(tokenPattern(/\[\s*\$?([a-zA-Z][a-zA-Z0-9]{0,15})\s*\]/))
@@ -650,7 +660,8 @@ function parseWalletCommandUnchecked(raw: string): WalletCommand {
       || raw.match(/\b(?:send|transfer|give)\s+(@[a-zA-Z0-9_]{1,15})\b/i)?.[1]
     : undefined;
   let text = raw.replace(/@[a-zA-Z0-9_]{1,15}/g, " ").replace(/\s+/g, " ").trim();
-  const launch = parseLaunch(launchCreatorBurnOption(text).text);
+  const launchBody = launchRequestText(raw)?.replace(/@[a-zA-Z0-9_]{1,15}/g, " ").replace(/\s+/g, " ").trim() || text;
+  const launch = parseLaunch(launchCreatorBurnOption(launchBody).text);
   if (launch) return launch.kind === "launch" ? { ...launch, ...rawLaunchFeeOptions } : launch;
   text = text.replace(/\bbuy\s*back\b/gi, "buy");
   const swapMatch = text.match(tokenPattern(`\\bswap\\s+\\$${NUMBER}\\s+(?:worth\\s+)?of\\s+\\$?(0x[a-fA-F0-9]{40}|[a-zA-Z][a-zA-Z0-9]{0,31})\\s+(?:for|to)\\s+\\$?(0x[a-fA-F0-9]{40}|[a-zA-Z][a-zA-Z0-9]{0,31})\\b`, "i"));

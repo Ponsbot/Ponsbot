@@ -6,6 +6,10 @@ import { isResumeReply } from "../lib/x-direct-post-policy";
 
 describe("reported launch identities", () => {
   it.each([
+    "launch token name SNTC20 with a ticker called SNTC",
+    "launch SNTC20 with a ticker called SNTC",
+    'launch SNTC20 with a ticker called "SNTC"',
+    "launch token name SNTC20 and the symbol named SNTC",
     "@Ponsbotfamily deploy a token called SNTC20 with a ticker called SNTC",
     "@Ponsbotfamily deploy token called SNTC20 with a ticker called SNTC",
     "@Ponsbotfamily deploy token called SNTC20 with a ticker SNTC",
@@ -20,7 +24,7 @@ describe("reported launch identities", () => {
       .toMatchObject({ name: "SNTC20", symbol: "SNTC" });
   });
 
-  it.each(["@Ponsbotfamily funded, deploy now", "funded, launch now", "deploy it now", "please launch now"])("never launches a control reply as a token: %s", async text => {
+  it.each(["@Ponsbotfamily funded, deploy now", "funded, launch now", "deploy it now", "please launch now", "funded, launch the token now", "funded, deploy this token now", "please deploy my previous token", "resume the token"])("never launches a control reply as a token: %s", async text => {
     expect(isResumeReply(text)).toBe(true);
     expect(parseWalletCommand(text).kind).toBe("unknown");
     expect(groundedCanonicalCommand(text)).toBeNull();
@@ -29,6 +33,7 @@ describe("reported launch identities", () => {
   });
 
   it("keeps explicit token identities and transfer instructions distinct from controls", () => {
+    expect(groundedCanonicalCommand('launch "Ticker Called Dream" ticker TCD')).toMatchObject({name:"Ticker Called Dream",symbol:"TCD"});
     expect(groundedCanonicalCommand('launch "Now" ticker NOW')).toMatchObject({ name: "Now", symbol: "NOW" });
     expect(groundedCanonicalCommand("deploy SNTC20")).toMatchObject({ name: "SNTC20", symbol: "SNTC20" });
     for (const text of ["funded deploy TOKEN ticker TKN", "funded deploy now and send ETH to @alice", "do not deploy now"])

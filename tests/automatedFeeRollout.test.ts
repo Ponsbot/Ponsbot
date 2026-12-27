@@ -76,6 +76,51 @@ describe("intentional operator program holds", () => {
     expect(ctx.rows.automatedFeePrograms[0].operatorDisabledAt).toBeUndefined();
   });
 });
+
+describe("bounded failed vault preparation", () => {
+  function prepared(patch: Record<string, unknown> = {}) {
+    const ctx=database();ctx.rows.automatedFeePrograms=[{_id:"prep",status:"prepared",enrollmentAttempts:0,...patch}];return ctx;
+  }
+  it("counts failures before signing and stops after eight, without faking signed attempts",async()=>{
+    const ctx=prepared();
+    for(let n=1;n<=8;n++){
+      await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",diagnosticDetail:"RPC temporarily unavailable"});
+      const row=ctx.rows.automatedFeePrograms[0];expect(row.enrollmentPreparationFailures).toBe(n);expect(row.enrollmentAttempts).toBe(0);
+      expect(row.status).toBe(n===8?"manual_review":"prepared");
+    }
+    expect(ctx.rows.automatedFeePrograms[0].nextEnrollmentAttemptAt).toBeUndefined();
+    await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",diagnosticDetail:"RPC temporarily unavailable"});
+    expect(ctx.rows.automatedFeePrograms[0].enrollmentPreparationFailures).toBe(8);
+  });
+  it("stops a permanent configuration mismatch immediately",async()=>{
+    const ctx=prepared();await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",diagnosticDetail:"AUTOMATED_FEE_CONTROL_ADDRESS does not match the signer configuration"});
+    expect(ctx.rows.automatedFeePrograms[0]).toMatchObject({status:"manual_review",enrollmentPreparationFailures:1,enrollmentDiagnosticCode:"ENROLLMENT_PREPARATION_CONFIG_FAILED"});
+  });
+  it("keeps reconciling an uncertain signed transaction without preparing another",async()=>{
+    const ctx=prepared({deploymentTransactionHash:h(1),deploymentSignedTransaction:"0x1234",enrollmentPreparationFailures:7});
+    await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",diagnosticDetail:"status RPC unavailable"});
+    expect(ctx.rows.automatedFeePrograms[0]).toMatchObject({status:"prepared",enrollmentPreparationFailures:7,deploymentTransactionHash:h(1),deploymentSignedTransaction:"0x1234",enrollmentDiagnosticCode:"ENROLLMENT_RECONCILIATION_FAILED"});
+  });
+  it.each(["exited","paused","manual_review"])("does not revive a %s program",async status=>{
+    const ctx=prepared({status});await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",diagnosticDetail:"RPC unavailable"});
+    expect(ctx.rows.automatedFeePrograms[0].status).toBe(status);expect(ctx.rows.automatedFeePrograms[0].enrollmentPreparationFailures).toBeUndefined();
+  });
+  it("counts unsigned layer failures even though the primary vault is confirmed",async()=>{
+    const ctx=prepared({deploymentTransactionHash:h(1),deploymentConfirmedAt:1});
+    for(let n=0;n<8;n++)await handler(engine.recordVaultPreparationFailure)(ctx,{programId:"prep",phase:"creator_layer",diagnosticDetail:"RPC temporarily unavailable"});
+    expect(ctx.rows.automatedFeePrograms[0]).toMatchObject({status:"manual_review",creatorLayerPreparationFailures:8,deploymentTransactionHash:h(1)});
+  });
+  it("does not let a stale defer callback revive exhausted preparation",async()=>{
+    const ctx=prepared({status:"manual_review",enrollmentPreparationFailures:8});
+    await handler(engine.deferVaultEnrollment)(ctx,{programId:"prep",nextAttemptAt:Date.now(),diagnosticCode:"OLD_CALLBACK"});
+    expect(ctx.rows.automatedFeePrograms[0].status).toBe("manual_review");
+  });
+  it("resets preparation failures only after persisting a durable signed deployment",async()=>{
+    const ctx=prepared({enrollmentPreparationFailures:7});
+    await handler(engine.persistPreparedVaultDeployment)(ctx,{programId:"prep",transactionHash:h(1),signedTransaction:"0x1234",transactionNonce:1,preparedAt:Date.now(),enrollmentTransactionHash:h(2)});
+    expect(ctx.rows.automatedFeePrograms[0]).toMatchObject({enrollmentPreparationFailures:0,enrollmentAttempts:1,deploymentTransactionHash:h(1)});
+  });
+});
 describe("verified cap revert recovery", () => {
   function fixture() {
     const ctx = database();

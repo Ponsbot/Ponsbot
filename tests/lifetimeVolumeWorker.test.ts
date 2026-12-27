@@ -59,6 +59,17 @@ beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(start); mocks.gecko.mock
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe("one durable volume worker", () => {
+  it("advances healthy old deadlines but preserves errors, frozen rows and totals",async()=>{
+    const f=fixture();
+    await f.add(1,{lastSuccessAt:start-11*HOUR_MS,nextCheckAt:start+9*HOUR_MS,confirmedVolumeUsd:42});
+    await f.add(2,{lastSuccessAt:start-11*HOUR_MS,nextCheckAt:start+9*HOUR_MS,lastError:"provider cooldown"});
+    await f.add(3,{lastSuccessAt:start-11*HOUR_MS,nextCheckAt:start+9*HOUR_MS,frozen:true});
+    expect(await f.call("applyRefreshCadence")).toMatchObject({advanced:1,status:"scheduled"});
+    expect(f.tables.tokenLifetimeVolumes[0]).toMatchObject({nextCheckAt:start-HOUR_MS,confirmedVolumeUsd:42});
+    expect(f.tables.tokenLifetimeVolumes[1].nextCheckAt).toBe(start+9*HOUR_MS);
+    expect(f.tables.tokenLifetimeVolumes[2].nextCheckAt).toBe(start+9*HOUR_MS);
+    expect(f.pending()).toHaveLength(1);
+  });
   it("repairs only a missing curve and is idempotent", async () => {
     vi.stubEnv("MARKET_INDEX_SECRET", "repair-test");
     try {
@@ -93,9 +104,9 @@ describe("one durable volume worker", () => {
     expect(f.pending()[0].at).toBe(start + 290_000);
   });
   it("uses a sparse cumulative-stat cadence and bounded batches", () => {
-    expect(LIFETIME_VOLUME_REFRESH_MS).toBe(20 * HOUR_MS);
-    expect(LIFETIME_VOLUME_DISCOVERY_MS).toBe(20 * HOUR_MS);
-    expect(LIFETIME_VOLUME_BACKFILL_MS).toBe(100 * 60_000);
+    expect(LIFETIME_VOLUME_REFRESH_MS).toBe(10 * HOUR_MS);
+    expect(LIFETIME_VOLUME_DISCOVERY_MS).toBe(10 * HOUR_MS);
+    expect(LIFETIME_VOLUME_BACKFILL_MS).toBe(50 * 60_000);
     expect(LIFETIME_VOLUME_RECENT_CANDLE_LIMIT).toBe(8);
     expect(LIFETIME_VOLUME_BATCH_LIMIT).toBe(12);
   });
