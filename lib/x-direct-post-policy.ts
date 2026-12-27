@@ -26,7 +26,7 @@ export function isResumeReply(text: string, botUsername = "Ponsbotfamily") {
     .trim();
   if (normalized.length > 240 || /\b(?:not|dont|do not|stop|cancel|never|havent|hasnt|isnt|cant|cannot|later|tomorrow)\b/.test(normalized)) return false;
   const body = normalized.replace(/\bthank you\b/g, ' ').split(' ').filter(word => word && !['please', 'pls', 'plz', 'thanks', 'ok', 'okay', 'hey', 'hi'].includes(word)).join(' ');
-  const action = "(?:(?:can|could|would) you |lets )?(?:resume|continue|proceed|retry|try again|go ahead)(?: (?:with )?(?:(?:my|the|this|that|same|previous|original) )*(?:launch|request|transaction|swap|trade|setup|position|it))?(?: now)?";
+  const action = "(?:(?:can|could|would) you |lets )?(?:(?:resume|continue|proceed|retry|try again|go ahead)(?: (?:with )?(?:(?:my|the|this|that|same|previous|original) )*(?:launch|request|transaction|swap|trade|setup|position|it))?|(?:launch|deploy)(?: it)?)(?: now)?";
   const funded = "(?:(?:i|ive|i have|i just|ive just|i have now|i have already) )?(?:funded(?: (?:it|(?:(?:my|the) )?wallet))?|added|sent|deposited)(?: (?:the |some |more )?(?:eth|funds|gas|money))?(?: (?:to|into) (?:my |the )?wallet)?";
   const ready = `(?:yes|done|im done|i am done|i did it|did it|finished|all set|good to go|ready|im ready|i am ready|wallet funded|my wallet is funded|its funded|funds added|${funded})(?: now| already)?`;
   // The whole reply must be a funding acknowledgement and/or an instruction

@@ -10,7 +10,7 @@ import { parseContextualBuy, resolveContextualBuyToken } from "../lib/contextual
 import { api, internal } from "./_generated/api";
 import { isFeeAssignmentQuestion, feeQuestionToken, feeAssignmentMessage } from "../lib/fee-assignment-question";
 
-import { unverifiedReplyDay, UNVERIFIED_REPLY_LIMIT, admitUnverifiedContinuation } from "./lib/xUnverifiedReplyLimit";
+import { unverifiedReplyDay, unverifiedReplyLimit, admitUnverifiedContinuation } from "./lib/xUnverifiedReplyLimit";
 import {
   internalAction,
   internalMutation,
@@ -545,7 +545,7 @@ export const consumeReplyLimit = internalMutation({
     if (postId) {
       const interaction = await ctx.db.query("xReplyInteractions").withIndex("by_post_id", q => q.eq("postId", postId)).unique();
       if (interaction?.authorXUserId === xUserId && interaction.authorVerified !== true
-        && (await unverifiedReplyDay(ctx, xUserId)).count >= UNVERIFIED_REPLY_LIMIT
+        && (await unverifiedReplyDay(ctx, xUserId)).count >= unverifiedReplyLimit(xUserId)
         && !await admitUnverifiedContinuation(ctx, interaction))
         return { allowed: false, reason: "unverified daily reply limit", shouldNotify: false };
       if (interaction && interaction.authorXUserId === xUserId && !interaction.replySuppressedReason &&
@@ -3707,7 +3707,7 @@ export const pollMentions = internalAction({
               postId: mention.id,
               status: "rejected",
               commandKind: "rate_limited",
-              safeError: "rate-limit notice suppressed for nested reply",
+              safeError: `${rate.reason || "reply rate limit"}; rate-limit notice suppressed for nested reply`,
             });
             processed += 1;
             continue;

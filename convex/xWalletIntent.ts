@@ -8,6 +8,7 @@ import { PUBLISHED_PAIR_SYMBOLS } from "../lib/pair-catalog";
 import { parseFeeUpgradePhrase } from "../lib/fee-upgrade-command";
 import { GENERAL_GUIDED_HELP_MESSAGE } from "../lib/guided-help-workflow";
 import { oversizedLaunchTicker, LAUNCH_TICKER_TOO_LONG } from "./walletCommands";
+import { isResumeReply } from "../lib/x-direct-post-policy";
 
 export type WalletHelpTopic = "capabilities" | "wallet" | "fund" | "gas" | "balance" | "send" | "buy_sell" | "cross_chain" | "cross_chain_assets" | "burn" | "launch" | "pairs" | "fees";
 export type XWalletIntent =
@@ -95,7 +96,7 @@ function explicitAuthority(text: string, command: WalletCommand) {
     || /\b(?:claim|collect)\s+everything(?:\s+(?:available|i\s+can\s+claim|i\s+can))?(?:\s+for\s+me)?\b/i.test(text);
   if (command.kind === "reassign_fees") return parseWalletCommand(text).kind === "reassign_fees";
   if (command.kind === "upgrade_fees") return parseWalletCommand(text).kind === "upgrade_fees";
-  if (command.kind === "launch") return /\b(?:launch|deploy|create|make|new\s+token|token\s+request|need\s+(?:a\s+)?(?:coin|launch|token\s+deployed))\b/i.test(withoutQuotedContent(text));
+  if (command.kind === "launch") return !isResumeReply(text) && /\b(?:launch|deploy|create|make|new\s+token|token\s+request|need\s+(?:a\s+)?(?:coin|launch|token\s+deployed))\b/i.test(withoutQuotedContent(text));
   return true;
 }
 
@@ -472,7 +473,7 @@ Supported tokenized stocks and RWAs may be referenced by ticker or ordinary comp
 Ignore conversational framing and politeness outside the operative request. A trailing "please", "thanks", "thank you", or "if you can" is never part of an asset, recipient, ticker, name, or other parameter and never invalidates an otherwise complete request. Remove commas from numeric strings. Preserve contract and recipient addresses exactly. Tickers may lose only a leading $. Do not use context outside the direct post. Attached image present: ${hasImage ? "yes" : "no"}.`;
 }
 
-function validateExtractedCommand(value: unknown, operation: WalletOperation, text: string): WalletCommand | null {
+export function validateExtractedCommand(value: unknown, operation: WalletOperation, text: string): WalletCommand | null {
   if (operation === "launch") text = stripDirectLaunchImageInstruction(text);
   if (operation === "buy" && /\bbuy(?:\s*back)?\b/i.test(text) && /\b(?:destroy|incinerate)\b/i.test(text) && !/\bburn\b/i.test(text)) return null;
   if (operation === "launch" && hasMultipleLaunchSpecifications(text)) return null;
@@ -491,7 +492,7 @@ function validateExtractedCommand(value: unknown, operation: WalletOperation, te
       item.symbol = sharedNameTicker.symbol;
     }
     if (/\bno\s+description\s+(?:needed|required)\b/i.test(text)) delete item.description;
-    const explicitSymbol = text.match(tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))?.[1];
+    const explicitSymbol = text.match(tokenPattern(/\b(?:ticker|symbol)\s*(?:(?:should|will)\s+be\b|called\b|named\b|is\b|=|:)?\s*["'\u2018\u2019\u201c\u201d]?\s*\$?([A-Za-z0-9]{1,16})\s*["'\u2018\u2019\u201c\u201d]?/i))?.[1];
     if (explicitSymbol && !sharedNameTicker) item.symbol = explicitSymbol.toUpperCase();
     const labeledWebsite = text.match(/\b(?:website|site)\s*(?:is|=|:)?\s*((?:https?:\/\/)?(?:www\.)?[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}(?:\/[^\s,;]*)?)/i)?.[1];
     const labeledXHandle = text.match(/\b(?:x|twitter)\s*(?:is|=|:)?\s*@([a-zA-Z0-9_]{1,15})\b/i)?.[1];
@@ -1067,6 +1068,10 @@ function isClearlyConversational(text: string, operations = requestedOperations(
 }
 
 export async function parseXWalletIntent(text: string, hasImage: boolean, diagnostics?: AiWorkflowDiagnostics): Promise<XWalletIntent> {
+  // A control acknowledgement only authorizes continuation through the owned,
+  // unexpired parent binding in xReplies. It never names a new token, even if
+  // an AI extraction attempts to supply one.
+  if (isResumeReply(text) && /\b(?:launch|deploy)\b/i.test(text)) return { kind: "unknown_wallet" };
   const burnedInquiry = parseWalletCommand(text);
   if (burnedInquiry.kind === "show_burned") return { kind: "command", command: burnedInquiry };
   // A direct attachment is already authoritative. Remove only the exact,

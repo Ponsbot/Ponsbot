@@ -88,6 +88,28 @@ describe("explicitly enabled Edge normal-form driver", () => {
 });
 
 describe("pipeline Cloudflare-only human handoff", () => {
+  it("continues normal Unlock after the key-list probe reports its expected locked 401", async () => {
+    const f = await fixture({ pipeline: true });
+    f.upstream.mockResolvedValue(new Response('{}', { status: 401 }));
+    const response = await f.window.fetch('/api/launch-keys');
+    expect(response.status).toBe(401);
+    expect(f.calls.some(call => call.method === 'batchFault')).toBe(false);
+    expect(f.state.autoBatch.running).toBe(true);
+    expect(f.state.autoBatch.phase).toBe('browser');
+    f.button.textContent='Unlock'; await f.tick();
+    expect(f.clicks).toEqual(['Verify','Unlock']);
+  });
+  it.each([
+    ['/api/launch-keys','POST',401], ['/api/session','POST',401],
+    ['/api/launch-keys/challenge','POST',401], ['/api/launch-keys','GET',403],
+    ['/api/launch-keys','GET',429], ['/api/launch-keys','POST',403],
+  ])("does not ignore an actual authorization/write restriction: %s %s %s", async (path,method,status) => {
+    const f = await fixture({ pipeline: true });
+    f.upstream.mockResolvedValue(new Response('{}',{status}));
+    await f.window.fetch(path,{method});
+    expect(f.calls.some(call => call.method==='batchFault' && call.params[1].kind==='http' && call.params[1].status===status)).toBe(true);
+    expect(f.state.autoBatch.phase).toBe('failed');
+  });
   it("continues ordinary enrollment without requesting human verification", async () => {
     const f = await fixture({ pipeline: true });
     expect(f.clicks).toEqual(["Verify"]);

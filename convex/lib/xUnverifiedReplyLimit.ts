@@ -4,8 +4,19 @@ import { guidedHelpOperationFromCommandKind, isGuidedHelpCompletion, withGuidedH
 import { isGasResumePrompt } from "../../lib/x-temporary-reply-policy";
 
 export const UNVERIFIED_REPLY_LIMIT = 10;
+// Bind the operator-approved exception to the immutable account ID, never a
+// mutable username or caller-supplied handle. All other rate windows still apply.
+const YAPODEUS_X_USER_ID = "1388250703169146880";
+export function unverifiedReplyLimit(xUserId: string) {
+  return xUserId === YAPODEUS_X_USER_ID ? 200 : UNVERIFIED_REPLY_LIMIT;
+}
 export const UNVERIFIED_REPLY_WARNING =
   "⚠️ You've used 7 of your 10 daily replies for unverified accounts. You can finish your current workflow. The limit resets at 00:00 UTC.";
+export function unverifiedReplyWarning(xUserId: string) {
+  const limit = unverifiedReplyLimit(xUserId);
+  return limit === UNVERIFIED_REPLY_LIMIT ? UNVERIFIED_REPLY_WARNING
+    : `⚠️ You've used ${limit - 3} of your ${limit} daily replies. You can finish your current workflow. The limit resets at 00:00 UTC.`;
+}
 
 export async function unverifiedReplyDay(ctx: MutationCtx, xUserId: string) {
   const day = new Date().toISOString().slice(0, 10);
@@ -52,7 +63,8 @@ async function continuationExpiry(ctx: MutationCtx, interaction: Doc<"xReplyInte
 
 export async function reserveUnverifiedReply(ctx: MutationCtx, xUserId: string, interaction: Doc<"xReplyInteractions">, text: string, kind: string) {
   const { day, row, count } = await unverifiedReplyDay(ctx, xUserId);
-  if (count >= UNVERIFIED_REPLY_LIMIT && !await admitUnverifiedContinuation(ctx, interaction)) {
+  const limit = unverifiedReplyLimit(xUserId);
+  if (count >= limit && !await admitUnverifiedContinuation(ctx, interaction)) {
     // A launch accepted before the daily budget filled can finish much later.
     // Prove the confirmed API transaction, not the text/emoji, before allowing
     // this final receipt. This cannot admit another command or a help prompt.
@@ -76,5 +88,5 @@ export async function reserveUnverifiedReply(ctx: MutationCtx, xUserId: string, 
   };
   if (row) await ctx.db.patch(row._id, { count: count + 1, ...continuation });
   else await ctx.db.insert("xUnverifiedReplyDays", { xUserId, day, count: 1, ...continuation });
-  return { allowed: true, warning: count + 1 === 7 };
+  return { allowed: true, warning: count + 1 === limit - 3 };
 }

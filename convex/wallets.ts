@@ -226,10 +226,13 @@ export function significantAmount(value: string, significantDigits = 6) {
   if (!/^-?[0-9]+(?:\.[0-9]+)?$/.test(normalized)) return value;
   const numeric = Number(normalized);
   if (!Number.isFinite(numeric)) return value;
-  return new Intl.NumberFormat("en-US", {
+  const formatted = new Intl.NumberFormat("en-US", {
     useGrouping: false,
     maximumSignificantDigits: significantDigits,
   }).format(numeric);
+  // Some runtimes retain insignificant fractional zeroes. Never trim zeroes
+  // from the integer part (e.g. 6600), or alter the underlying transfer amount.
+  return formatted.includes(".") ? formatted.replace(/0+$/, "").replace(/\.$/, "") : formatted;
 }
 
 function compactAssetDisplay(display: string | undefined) {

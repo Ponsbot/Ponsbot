@@ -101,6 +101,26 @@ async function add(ctx: ReturnType<typeof fixture>, key: string, priority: "A" |
 const take = (ctx: ReturnType<typeof fixture>) => invoke(queue.takeNext, ctx, { wakeToken: state(ctx).wakeToken });
 
 describe("unverified daily reply budget", () => {
+  it("gives only Yapodeus 200 daily replies at both intake and publication, without resetting counts", async () => {
+    const ctx = fixture(), owner = "1388250703169146880";
+    await ctx.db.insert("xUnverifiedReplyDays", { xUserId: owner, day: "2026-08-31", count: 196 });
+    await source(ctx, "special-197", "send", { authorXUserId: owner, authorVerified: false });
+    expect(await invoke(replies.consumeReplyLimit, ctx, { xUserId: owner, postId: "special-197" })).toMatchObject({ allowed: true });
+    expect((await invoke(queue.enqueue, ctx, { key: "special-197", postId: "special-197", text: "Sent 66 BEE6", kind: "reply" })).status).toBe("queued");
+    expect(row(ctx, "special-197").text).toContain("197 of your 200 daily replies");
+    expect(row(ctx, "special-197").text).not.toContain("7 of your 10");
+    for (let n = 198; n <= 201; n++) {
+      const id = `special-${n}`;
+      await source(ctx, id, "send", { authorXUserId: owner, authorVerified: false });
+      expect((await invoke(replies.consumeReplyLimit, ctx, { xUserId: owner, postId: id })).allowed).toBe(n <= 200);
+      expect((await invoke(queue.enqueue, ctx, { key: id, postId: id, text: "Sent 66 BEE6", kind: "reply" })).status).toBe(n <= 200 ? "queued" : "cancelled");
+    }
+    expect(ctx.rows.xUnverifiedReplyDays[0].count).toBe(200);
+    await ctx.db.insert("xUnverifiedReplyDays", { xUserId: "other", day: "2026-08-31", count: 10 });
+    await source(ctx, "other-11", "send", { authorXUserId: "other", authorVerified: false });
+    expect(await invoke(replies.consumeReplyLimit, ctx, { xUserId: "other", postId: "other-11" })).toMatchObject({ allowed: false, shouldNotify: false });
+    expect((await invoke(queue.enqueue, ctx, { key: "other-11", postId: "other-11", text: "Sent", kind: "reply" })).status).toBe("cancelled");
+  });
   it.each(["exact", "guided", "forged", "wrong-owner", "unconfirmed"])("checks the saved API receipt before allowing a delayed %s confirmation", async scenario => {
     const ctx = fixture();
     await ctx.db.insert("xUnverifiedReplyDays", { xUserId: "limited", day: "2026-08-31", count: 10 });

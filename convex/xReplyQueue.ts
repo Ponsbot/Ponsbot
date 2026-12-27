@@ -8,7 +8,7 @@ import { queueKind } from "./lib/xReplyQueueSchema";
 import { replyQueueExpiresAt, replyQueuePriority, replyQueueWaitMs } from "../lib/x-reply-queue-policy";
 import { temporaryXReplySuppressionReason } from "../lib/x-temporary-reply-policy";
 import { xCashtagSafeText } from "../lib/x-cashtag-policy";
-import { reserveUnverifiedReply, UNVERIFIED_REPLY_WARNING } from "./lib/xUnverifiedReplyLimit";
+import { reserveUnverifiedReply, unverifiedReplyWarning } from "./lib/xUnverifiedReplyLimit";
 import {
   guidedHelpCommandKind,
   guidedHelpOperationFromCommandKind,
@@ -176,7 +176,7 @@ export const enqueue = internalMutation({
         return { status: "cancelled" };
       }
       dailyWarning = budget.warning;
-      if (dailyWarning) safeText += `\n\n${UNVERIFIED_REPLY_WARNING}`;
+      if (dailyWarning) safeText += `\n\n${unverifiedReplyWarning(interaction.authorXUserId)}`;
     }
     const standalone = args.kind === "graduation" || (args.kind !== "poll_result" && args.kind !== "poll_created" && process.env.X_STANDALONE_MENTIONS_ENABLED === "true");
     await ctx.db.insert("xReplyQueue", {

@@ -71,6 +71,12 @@ The extension does not solve Turnstile, forge verification tokens, silently acce
 legal terms, revoke keys, or bypass enrollment restrictions. If Pons introduces another
 consent requirement, unavailable keys, or an unknown message, stop and report it.
 Normal browser verification still applies to every key enrollment.
+The normal website's read-only `GET /api/launch-keys` may return HTTP 401
+before its separate key-management grant is unlocked. The helper leaves that
+response unchanged and continues the normal Verify/Unlock flow; it does not
+treat the probe as a failed enrollment. Unauthorized writes or signatures,
+other authorization failures, screening, HTTP 403 and rate limits retain their
+existing fail-closed or same-wallet cooldown behavior.
 The user clarified that reserves are one per distinct future X user, not a rotating
 quota pool. That authorizes this local provisioning task; it is not a statement
 that Pons has endorsed the integration or waived any service restrictions.

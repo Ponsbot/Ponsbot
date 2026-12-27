@@ -76,6 +76,11 @@
       const method = (init?.method || (input instanceof Request ? input.method : "GET")).toUpperCase();
       if (url.origin !== location.origin) return response;
       if (!response.ok) {
+        // Pons probes the key list before its separate key-management grant is
+        // unlocked. This read-only 401 is the normal locked state, not a failed
+        // enrollment. Preserve it for the page's normal Verify/Unlock flow.
+        // Failed signatures, writes, screening, 403 and 429 still stop/retry.
+        if (method === "GET" && url.pathname === "/api/launch-keys" && response.status === 401) return response;
         if (/^\/api\/(launch-keys|session|legal)/.test(url.pathname)) {
           const state = await request("selection");
           if (state.autoBatch?.pipeline && (state.address || driverWallet)) {
