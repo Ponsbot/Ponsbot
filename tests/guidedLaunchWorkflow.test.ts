@@ -192,7 +192,7 @@ describe("guided X launch workflow", () => {
     ["assign 25% of fees to buyback and burn", 2500],
     ["half to buyback and burn", 5000],
     ["buyback and burn all", 10000],
-  ] as const)("does not enroll a new launch into percentage self-burn: %s", (choice) => {
+  ] as const)("does not enroll a new launch into percentage self-burn: %s", (choice, _expectedBps) => {
     let state = reachOptionalFields();
     for (let index = 0; index < 5; index += 1) state = answer(state, "no");
     const result = prompt(advanceGuidedLaunch(state, choice));

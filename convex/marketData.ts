@@ -6,6 +6,7 @@ import { newerSnapshot, reserveProviderAttempt, WEBSITE_REFRESH_LEASE_MS, WEBSIT
 import { COINGECKO_PAID_REQUESTS_PER_MINUTE, GECKO_REQUESTS_PER_MINUTE, coinGeckoMonthlyPaceRetryAt, geckoBudgetRetryAt, geckoRetryAt } from "../lib/gecko-budget-policy";
 import { activityDue, ACTIVITY_LEASE_MS } from "../lib/token-activity-policy";
 import { marketRefreshTtl } from "../lib/gecko-token-market";
+import { launchMarketTarget } from "../lib/launch-market-target";
 
 function authorize(secret: string) {
   if (!process.env.MARKET_INDEX_SECRET || secret !== process.env.MARKET_INDEX_SECRET) throw new Error("market data authorization failed");
@@ -37,7 +38,8 @@ export const acquire = mutation({
       const job = await ctx.db.query("websiteRefreshJobs").withIndex("by_token", q => q.eq("token", token)).unique();
       if (job && (job.leaseUntil > now || job.retryAt > now)) continue;
       const launch = await ctx.db.query("tokenLaunches").withIndex("by_normalized_token_address", q => q.eq("normalizedTokenAddress", token)).unique();
-      if (!launch?.publicPublished || !launch.tokenAddress || !launch.poolAddress) continue;
+      const identity = launch?.publicPublished ? launchMarketTarget(launch) : null;
+      if (!launch || !identity) continue;
       const state = await ctx.db.query("tokenMarketState").withIndex("by_normalized_token", q => q.eq("normalizedTokenAddress", token)).unique();
       const capAt = Math.max(state?.marketCapUpdatedAt ?? 0, launch.publicMarketCapUpdatedAt ?? 0);
       const cap = (state?.marketCapUpdatedAt ?? 0) >= (launch.publicMarketCapUpdatedAt ?? 0) ? state?.marketCapUsd : launch.publicMarketCapUsd;
@@ -49,9 +51,8 @@ export const acquire = mutation({
         if (job) await ctx.db.patch(job._id, fresh); else await ctx.db.insert("websiteRefreshJobs", fresh);
         continue;
       }
-      targets.push({ tokenAddress: token, curveAddress: launch.poolAddress, pairToken: launch.pairToken ?? `0x${"0".repeat(40)}`,
-        factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
-        graduated: state?.graduated === true || launch.publicGraduated === true,
+      targets.push({ ...identity, tokenAddress: token,
+        graduated: identity.protocolVersion === 3 || state?.graduated === true || launch.publicGraduated === true,
         poolFee: state?.poolFee, tickSpacing: state?.tickSpacing, job });
     }
     if (!targets.length) return [];

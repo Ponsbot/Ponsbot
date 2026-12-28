@@ -7,6 +7,7 @@ import { ponsV4PoolId } from "./lifetime-volume";
 import { mapWithConcurrency } from "./bounded-concurrency";
 import type { WebsiteSnapshot } from "./website-market";
 import { GECKO_TOKEN_BATCH_SIZE, geckoTokenMarkets } from "./gecko-token-market";
+import { isPonsV3Factory } from "./pons-v3";
 
 export function mergeCatalogSnapshots(snapshots: WebsiteSnapshot[], now = Date.now()): WebsiteSnapshot[] {
   const merged = new Map<string, WebsiteSnapshot>();
@@ -32,7 +33,10 @@ export async function refreshWebsiteCatalog(client: ConvexHttpClient, secret: st
   const hook: Address | undefined = hookRecord ? JSON.parse(hookRecord.json) : undefined;
   const pools = new Map<string, string>();
   for (const target of targets) {
-    const pool = target.graduated
+    const instant = target.protocolVersion === 3 || isPonsV3Factory(target.factoryAddress);
+    const pool = instant
+      ? /^0x[\da-f]{64}$/i.test(target.poolId || "") ? target.poolId : undefined
+      : target.graduated
       ? hook && target.poolFee !== undefined && target.tickSpacing !== undefined
         ? ponsV4PoolId(target.tokenAddress as Address, target.pairToken as Address, target.poolFee, target.tickSpacing, hook) : undefined
       : target.curveAddress;

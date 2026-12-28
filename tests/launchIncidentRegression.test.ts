@@ -48,7 +48,7 @@ describe("transfer quantity formatting", () => {
   });
   it("also strips zero padding returned by the production Intl runtime", () => {
     const spy = vi.spyOn(Intl, "NumberFormat").mockImplementation(function () {
-      return { format: () => "66.0000" } as Intl.NumberFormat;
+      return { format: () => "66.0000" } as unknown as Intl.NumberFormat;
     });
     try { expect(significantAmount("66")).toBe("66"); } finally { spy.mockRestore(); }
   });

@@ -11,7 +11,7 @@ import { geckoTokenMarkets } from "./gecko-token-market";
 import { PONS_V3_FACTORY, ponsV3FactoryAbi, isPonsV3Factory } from "./pons-v3";
 
 type Rpc = ReturnType<typeof createPublicClient>;
-export type WebsiteMarketTarget = { tokenAddress: string; curveAddress: string; pairToken: string; graduated: boolean; poolFee?: number; tickSpacing?: number; hook?: `0x${string}`; factoryAddress?: string; protocolVersion?: number };
+export type WebsiteMarketTarget = { tokenAddress: string; curveAddress: string; pairToken: string; graduated: boolean; poolId?: string; poolFee?: number; tickSpacing?: number; hook?: `0x${string}`; factoryAddress?: string; protocolVersion?: number };
 export type WebsiteSnapshot = { tokenAddress: string; observedAt: number; marketCapUsd?: number; marketCapSource?: "gecko" | "onchain"; volume24hUsd?: number; volumeObservedAt?: number; lastTradeAt?: number; graduated?: boolean; poolFee?: number; tickSpacing?: number };
 const factoryAbi = parseAbi([
   "function getLaunchedToken(address token) view returns ((address token,address curve,address deployer,address creatorFeeRecipient,address pairToken,uint256 graduationThreshold,uint24 poolFee,int24 tickSpacing,uint16 creatorTaxBps,bool buybackEnabled,uint8 phase,uint256 sweptQuote,uint256 sweptTokens,uint256 sweptAt,bool exists))",
@@ -113,7 +113,7 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
     }
     resolved.set(token, current);
     try {
-      const pool = current.graduated
+      const pool = instant(current) && /^0x[\da-f]{64}$/i.test(current.poolId || "") ? current.poolId! : current.graduated
         ? ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, await poolHook(current))
         : current.curveAddress;
       pools.set(pool.toLowerCase(), token);
@@ -173,7 +173,8 @@ export async function refreshWebsiteMarkets(client: ConvexHttpClient, secret: st
         const [q, t] = await withRpc(rpc => rpc.readContract({ address: current.curveAddress as Address, abi: curveAbi, functionName: "getReserves" }));
         tokenInQuote = Number(formatUnits(q, quote.decimals)) / Number(formatUnits(t, metadata.decimals));
       } else {
-        const pool = ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, await poolHook(current));
+        const pool = instant(current) && /^0x[\da-f]{64}$/i.test(current.poolId || "") ? current.poolId!
+          : ponsV4PoolId(token as Address, current.pairToken as Address, current.poolFee!, current.tickSpacing!, await poolHook(current));
         const [sqrt] = await withRpc(rpc => rpc.readContract({ address: config.stateView, abi: stateAbi, functionName: "getSlot0", args: [pool as `0x${string}`] }));
         const ratio = (Number(sqrt) / 2 ** 96) ** 2;
         tokenInQuote = (token < current.pairToken.toLowerCase() ? ratio : 1 / ratio) * 10 ** (metadata.decimals - quote.decimals);

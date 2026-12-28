@@ -8,6 +8,18 @@ import { geckoSharedFetch } from "../lib/gecko-shared";
 import { geckoTokenMarkets } from "../lib/gecko-token-market";
 describe("catalog token and pool fallback merge", () => {
   const now = 1000000;
+  it("uses the recorded V3 pool ID, never the legacy hook", async () => {
+    const token = `0x${"1".repeat(40)}`, poolId = `0x${"a".repeat(64)}`, at = Date.now();
+    vi.mocked(geckoTokenMarkets).mockResolvedValue(new Map([[token,{tokenAddress:token,observedAt:at,volume24hUsd:12}]]));
+    vi.mocked(geckoSharedFetch).mockResolvedValue(new Response(JSON.stringify({data:[{attributes:{address:poolId,fdv_usd:"1000"}}]}),{headers:{"x-market-observed-at":String(at)}}));
+    const mutation = vi.fn(async (ref: Parameters<typeof getFunctionName>[0]) => getFunctionName(ref) === "marketData:acquireCatalog" ? {offset:0} : null);
+    const query = vi.fn(async (ref: Parameters<typeof getFunctionName>[0]) => getFunctionName(ref) === "site:marketCatalogTargets"
+      ? [{tokenAddress:token,curveAddress:`0x${"0".repeat(40)}`,poolId,protocolVersion:3,graduated:true}] : {});
+    await refreshWebsiteCatalog({query,mutation} as unknown as ConvexHttpClient,"test");
+    expect(geckoSharedFetch).toHaveBeenCalledWith(expect.stringContaining(poolId),60_000,8_000,true,true);
+    expect(mutation.mock.calls.find(([ref])=>getFunctionName(ref)==="marketData:recordCatalog"))
+      .toEqual([expect.anything(),expect.objectContaining({snapshots:[expect.objectContaining({tokenAddress:token,marketCapUsd:1000,volume24hUsd:12})]})]);
+  });
   it("never republishes the simple batch cap from the background catalog", async () => {
     const token = '0x0000000000000000000000000000000000000001';
     const pool = '0x0000000000000000000000000000000000000002';

@@ -117,7 +117,7 @@ describe("realized bot trading P&L",()=>{
 
 describe("untraded tokens do not contaminate trading P&L", () => {
   const junk = "0x2222222222222222222222222222222222222222";
-  it.each([{}, { [junk]: 1000000 }])("ignores unrelated wallet tokens whether priced or unidentified: %j", extraPrices => {
+  it.each<Record<string, number>>([{}, { [junk]: 1000000 }])("ignores unrelated wallet tokens whether priced or unidentified: %j", extraPrices => {
     const state = initialPnlState();
     applyPnlFill(state, { token, side: "buy", amount: "100", cashUsd: 50, at: now - 1000 });
     const balances = { [token]: "100", [junk]: "999999999999999999999999999999" };

@@ -12,6 +12,7 @@ import { paginationOptsValidator } from "convex/server";
 import { isTokenIndexExcluded } from "../lib/token-index-exclusions";
 import { hasPublicFeeBuyback } from "../lib/burn-stats";
 import { isPonsbotHalfTotal } from "../lib/creator-burn-percentage";
+import { launchMarketTarget } from "../lib/launch-market-target";
 
 function publicLaunch(
   launch: {
@@ -538,7 +539,7 @@ export const marketIndexTargets = query({
     const launches = requested.filter((item) => item !== null);
     return Promise.all(
       launches
-        .filter((launch) => launch.tokenAddress && launch.poolAddress)
+        .filter((launch) => launchMarketTarget(launch) && !isTokenIndexExcluded(launch.tokenAddress!))
         .map(async (launch) => {
           const market = await ctx.db
             .query("tokenMarketState")
@@ -550,16 +551,12 @@ export const marketIndexTargets = query({
             )
             .unique();
           return {
-            tokenAddress: launch.tokenAddress!,
-            curveAddress: launch.poolAddress!,
-            factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
-            pairToken:
-              launch.pairToken || "0x0000000000000000000000000000000000000000",
+            ...launchMarketTarget(launch)!,
             indexedThroughBlock: market?.indexedThroughBlock,
             lastBuyAt: market?.lastBuyAt,
             marketCapUsd: market?.marketCapUsd,
             marketCapUpdatedAt: market?.marketCapUpdatedAt,
-            graduated: market?.graduated,
+            graduated: launch.protocolVersion === 3 || launch.publicGraduated === true || market?.graduated === true,
             poolFee: market?.poolFee,
             tickSpacing: market?.tickSpacing,
             graduationCheckedAt: market?.graduationCheckedAt,
@@ -582,14 +579,12 @@ export const marketCatalogTargets = query({
     ]);
     const byToken = new Map(markets.map((market) => [market.normalizedTokenAddress, market]));
     return launches.flatMap((launch) => {
-      if (!launch.tokenAddress || !launch.poolAddress) return [];
-      const market = byToken.get(launch.tokenAddress.toLowerCase());
+      const identity = launchMarketTarget(launch);
+      if (!identity || isTokenIndexExcluded(identity.tokenAddress)) return [];
+      const market = byToken.get(identity.tokenAddress.toLowerCase());
       return [{
-        tokenAddress: launch.tokenAddress,
-        curveAddress: launch.poolAddress,
-        factoryAddress: launch.factoryAddress, protocolVersion: launch.protocolVersion,
-        pairToken: launch.pairToken || "0x0000000000000000000000000000000000000000",
-        graduated: launch.publicGraduated ?? market?.graduated ?? false,
+        ...identity,
+        graduated: identity.protocolVersion === 3 || launch.publicGraduated === true || market?.graduated === true,
         poolFee: market?.poolFee,
         tickSpacing: market?.tickSpacing,
       }];

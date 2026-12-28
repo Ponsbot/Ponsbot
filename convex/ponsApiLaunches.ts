@@ -280,9 +280,12 @@ export const finish = internalAction({
       const message=ponsApiFailureMessage("budget_exhausted");
       await ctx.runMutation(internal.wallets.updateWalletRequest,{requestId,status:"failed",finalMessage:message,safeError:message,diagnosticCode:"PONS_API_budget_exhausted"});
     }else if(job.status==="confirmed" && result.transactionHash && result.tokenAddress && result.poolId && result.positionId){
+      const owner = await ctx.runQuery(internal.wallets.getXUserAndWallet, { xUserId: request.ownerXUserId });
+      const launcherUsername = owner?.user.username || wallet.xUsername;
       await ctx.runMutation(internal.wallets.recordConfirmedExecution,{
         requestId,walletId:wallet._id,to:PONS_V3_FACTORY,valueWei:"0",callKind:"pons_api_launch",transactionHash:result.transactionHash,blockNumber:result.blockNumber,
         launch:{launchViaApi:true,protocolVersion:3,factoryAddress:PONS_V3_FACTORY,poolId:result.poolId,sourcePostId:request.sourcePostId,ownerXUserId:request.ownerXUserId,
+          ...(launcherUsername ? { launcherUsername } : {}),
           launchMode:"pons",name:command.name,symbol:command.symbol,imageUri:result.imageUri||"",description:command.description||"",website:command.website||"",twitter:command.twitter||"",telegram:command.telegram||"",
           pairToken:result.pairToken,devBuyWei:"0",tokenAddress:result.tokenAddress,positionId:result.positionId,creatorFeeRecipient:wallet.address,normalizedCreatorFeeRecipient:wallet.address.toLowerCase()},
       });
@@ -319,6 +322,26 @@ export const markFinalized=internalMutation({args:{requestId:v.string()},handler
   const job=await ctx.db.query("ponsApiLaunches").withIndex("by_request",q=>q.eq("requestId",requestId)).unique();
   if(job && ["confirmed","failed","review"].includes(job.status) && !job.finalizedAt)await ctx.db.patch(job._id,{finalizedAt:Date.now()});
 }});
+
+// Operator-only metadata repair. Never execute or replay a launch, change its
+// owner/fee recipient, or invent an X identity for an operator-only smoke test.
+export const backfillApiAttribution = internalMutation({
+  args: { cursor: v.optional(v.string()) },
+  handler: async (ctx, { cursor }) => {
+    const page = await ctx.db.query("tokenLaunches").paginate({ cursor: cursor ?? null, numItems: 100 });
+    let updated = 0;
+    for (const launch of page.page) {
+      if (!launch.launchViaApi || launch.launcherUsername) continue;
+      const user = await ctx.db.query("xReplyUsers").withIndex("by_x_user_id", q => q.eq("xUserId", launch.ownerXUserId)).unique();
+      const wallet = await ctx.db.get(launch.walletId);
+      const username = user?.username || (wallet?.ownerXUserId === launch.ownerXUserId ? wallet.xUsername : undefined);
+      if (!username || !/^[a-zA-Z0-9_]{1,15}$/.test(username)) continue;
+      await ctx.db.patch(launch._id, { launcherUsername: username, updatedAt: Date.now() });
+      updated++;
+    }
+    return { updated, done: page.isDone, cursor: page.continueCursor };
+  },
+});
 
 export const due = internalQuery({args:{},handler:async ctx=>{
   const rows=await Promise.all((["prepared","pending"] as const).map(status=>ctx.db.query("ponsApiLaunches")
