@@ -3,11 +3,12 @@ export type LiveSnapshot = { cashWei: string; tokens: Array<{ token: string; amo
 export type LiveBudget = { day: string; buyWei: string; gasReservedWei: string; trades: number };
 export function reserveLiveDecision(raw: unknown, policyValue: AgentPolicy, snapshot: LiveSnapshot, previous: LiveBudget | undefined, now: number) {
   const decision = agentDecisionSchema.parse(raw), policy = agentPolicySchema.parse(policyValue);
-  if (!snapshot.complete || snapshot.observedAt > now || now - snapshot.observedAt > 60000) throw new Error("LIVE_BALANCES_UNAVAILABLE");
-  const cash = BigInt(units.parse(snapshot.cashWei)), day = new Date(now).toISOString().slice(0, 10);
+  const day = new Date(now).toISOString().slice(0, 10);
   if (previous && day < previous.day) throw new Error("CLOCK_ROLLBACK");
   const budget = previous?.day === day ? { ...previous } : { day, buyWei: "0", gasReservedWei: "0", trades: 0 };
   if (decision.action === "hold") return { decision, budget };
+  if (!snapshot.complete || snapshot.observedAt > now || now - snapshot.observedAt > 60000) throw new Error("LIVE_BALANCES_UNAVAILABLE");
+  const cash = BigInt(units.parse(snapshot.cashWei));
   const quantity = BigInt(decision.amount), gas = BigInt(policy.maxGasPerTradeWei), reserve = BigInt(policy.reserveWei);
   if (cash < gas + reserve) throw new Error("INSUFFICIENT_GAS_RESERVE");
   if (budget.trades >= policy.maxTradesPerDay || BigInt(budget.gasReservedWei) + gas > BigInt(policy.maxDailyGasWei)) throw new Error("LIVE_DAILY_LIMIT");

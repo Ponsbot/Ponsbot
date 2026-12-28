@@ -8,7 +8,7 @@ import { tradingAgentCapabilities } from "../lib/trading-agents/config";
 import { advanceYardSchedule, botThoughtSchema, dueYardCycle, initialYardSchedule } from "../lib/trading-agents/bot-yard";
 import { agentDecisionSchema, isAgentPlatformToken, units } from "../lib/trading-agents/policy";
 import { reserveLiveDecision, type LiveSnapshot } from "../lib/trading-agents/live-policy";
-import { runAgentModel } from "../lib/trading-agents/model";
+import { runBudgetedAgentModel } from "../lib/trading-agents/model";
 import { agentMarketsSchema, type AgentMarkets } from "../lib/trading-agents/market";
 import { botTradingInventory } from "../lib/trading-agents/trading-inventory";
 import type { AgentMarketContext } from "../lib/trading-agents/eliza-bridge";
@@ -128,6 +128,10 @@ export const work = internalAction({
     const leaseToken = crypto.randomUUID();
     const current = await ctx.runMutation(makeFunctionReference<"mutation", { leaseToken: string }, Lease | null>("tradingAgentLive:lease"), { leaseToken });
     if (!current) return;
+    const modelDeadline = Date.now() + 140_000;
+    let stageFailure = "LIVE_CONTEXT_FAILED";
+    const decide = (kind: "thought" | "trade", context: AgentMarketContext) => runBudgetedAgentModel(kind, context, openRouter,
+      () => ctx.runMutation(makeFunctionReference<"mutation", { cycleId: Id<"tradingAgentCycles">; leaseToken: string }, boolean>("tradingAgents:reserveModelCall"), { cycleId: current.cycleId, leaseToken }), modelDeadline);
     let ethUsd: number | undefined;
     let tradingMarkets: AgentMarkets | undefined;
     const finish = (resultJson: string, snapshot?: LiveSnapshot, failed = false, failureCode?: string, gasFallbackThought = false) => ctx.runMutation(makeFunctionReference<"mutation", { cycleId: Id<"tradingAgentCycles">; leaseToken: string; resultJson: string; snapshotJson?: string; marketsJson?: string; failed: boolean; failureCode?: string; ethUsd?: number; gasFallbackThought?: boolean }>("tradingAgentLive:complete"), {
@@ -137,10 +141,11 @@ export const work = internalAction({
       const context = await ctx.runQuery(makeFunctionReference<"query", { cycleId: Id<"tradingAgentCycles">; leaseToken: string }, { tokens: Array<{ address: string; symbol: string }>; recentLog: AgentMarketContext["recentLog"]; yard: AgentMarketContext["yard"] }>("tradingAgents:workerContext"), { cycleId: current.cycleId, leaseToken });
       if (current.kind === "thought") {
         // Thoughts are not transactions. They must not depend on inventory, pricing, or signer availability.
-        if (!await ctx.runMutation(makeFunctionReference<"mutation", { cycleId: Id<"tradingAgentCycles">; leaseToken: string }, boolean>("tradingAgents:reserveModelCall"), { cycleId: current.cycleId, leaseToken })) throw new Error("MODEL_LIMIT");
-        const result = await runAgentModel("thought", { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
+        stageFailure = "MODEL_UNAVAILABLE";
+        const result = await decide("thought", { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
           observedAt: Date.now(), strategy: current.agent.strategy, character: { name: current.agent.name, description: current.agent.description ?? current.agent.strategy }, policy: current.agent.policy,
-          tokens: context.tokens, cashWei: "0", holdings: [], holdingsAvailable: false, recentLog: context.recentLog, yard: context.yard }, AbortSignal.timeout(50000), openRouter);
+          tokens: context.tokens, cashWei: "0", holdings: [], holdingsAvailable: false, recentLog: context.recentLog, yard: context.yard });
+        stageFailure = "LIVE_COMPLETION_FAILED";
         await finish(JSON.stringify(result));
         return;
       }
@@ -160,30 +165,33 @@ export const work = internalAction({
       await ctx.runMutation(makeFunctionReference<"mutation", { agentId: Id<"tradingAgents">; snapshotJson: string }>("tradingAgentLive:saveHoldings"), {
         agentId: current.agent._id, snapshotJson: JSON.stringify(snapshot),
       });
-      if (!await ctx.runMutation(makeFunctionReference<"mutation", { cycleId: Id<"tradingAgentCycles">; leaseToken: string }, boolean>("tradingAgents:reserveModelCall"), { cycleId: current.cycleId, leaseToken })) throw new Error("MODEL_LIMIT");
+      stageFailure = "MODEL_UNAVAILABLE";
       if (BigInt(snapshot.cashWei) < BigInt(current.agent.policy.maxGasPerTradeWei) + BigInt(current.agent.policy.reserveWei)) {
-        const thought = await runAgentModel("thought", { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
+        const thought = await decide("thought", { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
           observedAt: Date.now(), strategy: current.agent.strategy, character: { name: current.agent.name, description: current.agent.description ?? current.agent.strategy }, policy: current.agent.policy,
-          tokens: context.tokens, cashWei: "0", holdings: [], holdingsAvailable: false, recentLog: context.recentLog, yard: context.yard }, AbortSignal.timeout(50000), openRouter);
+          tokens: context.tokens, cashWei: "0", holdings: [], holdingsAvailable: false, recentLog: context.recentLog, yard: context.yard });
+        stageFailure = "LIVE_COMPLETION_FAILED";
         await finish(JSON.stringify(thought), snapshot, false, undefined, true);
         return;
       }
-      const result = await runAgentModel(current.kind, { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
+      const result = await decide(current.kind, { agentId: current.agent._id, cycleId: current.cycleId, policyVersion: current.agent.policyVersion,
         observedAt: markets.observedAt, strategy: current.agent.strategy, character: { name: current.agent.name, description: current.agent.description ?? current.agent.strategy }, policy: current.agent.policy,
         ethUsd: markets.ethUsd,
         positionCount: botTradingInventory(snapshot.tokens, markets.tokens.filter(t => context.tokens.some(c => c.address === t.address) || heldAllowed.includes(t.address))).positionCount,
         tokens: markets.tokens.filter(t => allowed.has(t.address)).map(({ address, symbol, decimals, priceUsd, priceObservedAt, volume24hUsd }) => ({ address, symbol, decimals, priceUsd, priceObservedAt, volume24hUsd })),
-        cashWei: snapshot.cashWei, holdings: snapshot.tokens.filter(t => allowed.has(t.token)), recentLog: context.recentLog, yard: context.yard }, AbortSignal.timeout(50000), openRouter);
+        cashWei: snapshot.cashWei, holdings: snapshot.tokens.filter(t => allowed.has(t.token)), recentLog: context.recentLog, yard: context.yard });
       let finalSnapshot = snapshot;
-      if (current.kind === "trade") {
+      if ("action" in result && result.action !== "hold") {
+        stageFailure = "LIVE_BALANCE_REFRESH_FAILED";
         const refreshed = await fetch(new URL(base.toString().replace(/live-context$/, "live-balances")), { method: "POST",
           headers: { authorization: `Bearer ${process.env.WALLET_SIGNER_TOKEN}`, "content-type": "application/json" },
           body: JSON.stringify({ agentId: current.agent._id, walletAddress: current.agent.walletAddress, tokens: [...new Set([...snapshot.tokens.map(t=>t.token),...markets.tokens.map(t=>t.address)])].slice(0,100) }), signal: AbortSignal.timeout(25000) });
         if (!refreshed.ok) throw new Error("LIVE_BALANCE_REFRESH_FAILED");
         finalSnapshot = snapshotSchema.parse(await refreshed.json());
       }
+      stageFailure = "LIVE_COMPLETION_FAILED";
       await finish(JSON.stringify(result), finalSnapshot);
-    } catch (error) { await finish("{}", undefined, true, agentFailureCode(error)); }
+    } catch (error) { const code = agentFailureCode(error); await finish("{}", undefined, true, code === "LIVE_UNCLASSIFIED_FAILURE" ? stageFailure : code); }
   },
 });
 

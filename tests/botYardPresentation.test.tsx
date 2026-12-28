@@ -33,6 +33,15 @@ describe("Bot Yard presentation", () => {
     const html = renderToStaticMarkup(<BotYard bots={[]} />);
     expect(html).toContain("This area is quiet"); expect(html).not.toContain("Paper buy");
   });
+  it.each([
+    [false, [], "Trade skipped"],
+    [true, [], "Trade incomplete"],
+    [false, [`0x${"1".repeat(64)}`], "Trade incomplete"],
+  ] as const)("distinguishes skipped checks from attempted execution (%s)", (executionAttempted, hashes, label) => {
+    const bot = botYardPreviewBots()[0];
+    bot.logs = [{ id: "failure", at: Date.now(), kind: "trade", outcome: "failed", executionAttempted, transactionHashes: [...hashes], summary: "A required check failed." }];
+    expect(renderToStaticMarkup(<BotYard bots={[bot]} />)).toContain(label);
+  });
   it("does not construct a profile link from an invalid creator handle", () => {
     const html = renderToStaticMarkup(<BotYard bots={[{ ...botYardPreviewBots()[0], creatorUsername: "evil/path" }]} />);
     expect(html).toContain("Creator unavailable"); expect(html).not.toContain("https://x.com/");

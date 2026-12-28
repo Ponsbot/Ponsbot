@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import { botTokenMetadata } from "./lib/botTokenMetadata";
 import { diverseCandidates } from "../lib/trading-agents/diversification";
+import { agentFailureSummary } from "../lib/trading-agents/diagnostics";
 import { yardZones } from "../lib/trading-agents/yard-zones";
 import { yardAwareness } from "../lib/trading-agents/yard-awareness";
 import { pnlDisplay, loadPnlState } from "../lib/trading-agents/pnl";
@@ -180,10 +181,8 @@ function yardLog(cycle: Doc<"tradingAgentCycles">): BotYardLog | null {
   if (cycle.status === "leased") return null;
   const base = { id: cycle._id, at: cycle.completedAt ?? cycle.createdAt, kind: cycle.kind ?? "trade" } as const;
   if (cycle.thought) return { ...base, outcome: "thought", summary: cycle.thought };
-  if (cycle.status === "rejected" || cycle.status === "abandoned") return { ...base, outcome: "failed", transactionHashes: cycle.transactionHashes,
-    summary: cycle.diagnosticCode === "LIVE_PARTIAL_FUNDING" || cycle.diagnosticCode === "LIVE_EXECUTION_INCOMPLETE"
-      ? "The trade did not fully complete. Confirmed steps are linked below; any remaining assets stay in the bot wallet."
-      : cycle.kind === "thought" ? "This observation could not be completed." : "The trade was skipped because its checks did not complete or a trading limit was reached." };
+  if (cycle.status === "rejected" || cycle.status === "abandoned") return { ...base, outcome: "failed", transactionHashes: cycle.transactionHashes, executionAttempted: !!cycle.executionId,
+        summary: agentFailureSummary(cycle.diagnosticCode, cycle.kind ?? "trade", !!cycle.transactionHashes?.length, !!cycle.executionId) };
   try {
     const decision = agentDecisionSchema.parse(JSON.parse(cycle.decisionJson ?? ""));
     const quote = cycle.quoteJson ? JSON.parse(cycle.quoteJson) as { amountOut?: string } : undefined;

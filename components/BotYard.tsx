@@ -69,7 +69,7 @@ export function BotYard({ bots, preview = false, onSelect, headingAction, zone: 
           <h3 className={styles.logHeading}>Bot log <span>{selected.logs.length} recent entries</span></h3>
           <ol className={styles.log} aria-label={`${selected.name} activity`}>
             {selected.logs.map(entry => <li key={entry.id}>
-              <div className={styles.logMeta}><span>{entry.kind === "thought" ? "Thought" : entry.outcome === "paper_filled" ? `Paper ${entry.side ?? "trade"}` : entry.outcome === "live_filled" ? `Completed ${entry.side ?? "trade"}` : entry.outcome === "executing" ? "Trade processing" : entry.outcome === "failed" ? "Trade incomplete" : "Holding"}</span>
+              <div className={styles.logMeta}><span>{entry.kind === "thought" ? "Thought" : entry.outcome === "paper_filled" ? `Paper ${entry.side ?? "trade"}` : entry.outcome === "live_filled" ? `Completed ${entry.side ?? "trade"}` : entry.outcome === "executing" ? "Trade processing" : entry.outcome === "failed" ? entry.executionAttempted || entry.transactionHashes?.length ? "Trade incomplete" : "Trade skipped" : "Holding"}</span>
                 <BotLocalTime at={entry.at} /></div>
               {botBuyLabel(entry) && <p><strong>{botBuyLabel(entry)}</strong></p>}
               <p>{entry.summary}</p>
