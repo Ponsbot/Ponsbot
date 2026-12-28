@@ -31,6 +31,7 @@ import { loadAuthorProfiles } from "../lib/x-author-profiles";
 import { grokLaunchFeeRejection, GROK_EXTERNAL_LAUNCH_FEES } from "../lib/launch-recipient-policy";
 import { normalizeLaunchFeeOptions } from "./walletCommands";
 import { launchAccountRejection } from "../lib/launch-account-policy";
+import { X_WALLET_REQUIRED_MESSAGE } from "../lib/x-wallet-provisioning";
 import type { WalletCommand } from "./walletCommands";
 import { buyTargetContractReply, NON_INDEXED_BUY_TARGET_MESSAGE } from "../lib/buy-target-policy";
 import { BURNED_TOKEN_CA_MESSAGE } from "../lib/burned-token-inquiry";
@@ -1459,11 +1460,12 @@ async function resolveXRecipient(
       ? { subscriptionType: user.subscription_type }
       : {}),
   });
-  const wallet = await ctx.runAction(internal.wallets.ensureWallet, {
+  const owner = await ctx.runQuery(internal.wallets.getXUserAndWallet, {
     xUserId: user.id,
   });
+  const wallet = owner?.wallet;
   if (!wallet?.address)
-    throw new Error("the recipient wallet could not be prepared");
+    throw new Error("the recipient needs to ask Pons Bot to show their wallet first");
   const bound = await ctx.runMutation(
     internal.xReplies.bindInteractionRecipient,
     {
@@ -1883,15 +1885,8 @@ export const retryInteraction = internalAction({
         }
       }
       if (liquidityRequest) {
-        // A first liquidity request is also a wallet-provisioning event, just
-        // like other Pons Bot wallet commands. Continuations are idempotent.
-        try { await ctx.runAction(internal.wallets.ensureWallet, { xUserId: current.user.xUserId }); }
-        catch {
-          const message = "⚠️ I couldn’t create your Pons Bot wallet just now. Reply with your liquidity request again shortly.";
-          const responsePostId = await publishReplyOnce(ctx, message, postId, undefined, true, { kind: "liquidity" });
-          await ctx.runMutation(internal.xReplies.updateInteraction, { postId, status: "completed", commandKind: "liquidity", responsePostId });
-          return;
-        }
+        // Drafts, questions, empty position lists and errors are not wallet
+        // creation events. The liquidity handler already requires a wallet.
         const result = await ctx.runAction(internal.liquidity.handle, { ownerXUserId: current.user.xUserId, source: "x", scope: `x:${current.user.xUserId}`, requestKey: `x:${postId}`, text: guidedLiquidityText, parentPostId: current.interaction.parentPostId });
         if (result.handled) {
           await ctx.runMutation(internal.xReplies.updateInteraction, { postId, status: "processing", commandKind: "liquidity" });
@@ -2206,11 +2201,14 @@ export const retryInteraction = internalAction({
           });
           return;
         }
-        const wallet = await ctx.runAction(internal.wallets.ensureWallet, {
+        const owner = await ctx.runQuery(internal.wallets.getXUserAndWallet, {
           xUserId: current.user.xUserId,
         });
-        if (!wallet?.address)
-          throw new Error("the wallet could not be prepared");
+        const wallet = owner?.wallet;
+        if (!wallet?.address) {
+          await publishReplyOnce(ctx, X_WALLET_REQUIRED_MESSAGE, postId, undefined, false, { ok: false, kind: "reply" });
+          return;
+        }
         let quote;
         try {
           quote = await ctx.runAction(internal.xHoudini.createQuote, {
@@ -2504,10 +2502,8 @@ export const retryInteraction = internalAction({
           });
           return;
         }
-        await ctx.runAction(internal.wallets.ensureWallet, {
-          xUserId: current.user.xUserId,
-          ...(intent.command.kind === "launch" ? { forLaunch: true } : {}),
-        });
+        // Execution owns provisioning after validation. Never allocate here:
+        // parsed unknowns, reserved tickers and error-only requests reach here.
         const recipient =
           intent.command.kind === "send" ||
           intent.command.kind === "buy_and_send" ||
@@ -2516,8 +2512,10 @@ export const retryInteraction = internalAction({
             : intent.command.kind === "launch"
               ? intent.command.feeRecipient
               : undefined;
+        const sender = recipient ? await ctx.runQuery(internal.wallets.getXUserAndWallet, { xUserId: current.user.xUserId }) : null;
         const recipientAddress =
           recipient && recipient.toLowerCase() !== "holders" && recipient !== "self"
+          && sender?.wallet
             ? current.interaction.recipientAddress ||
               (/^0x[a-fA-F0-9]{40}$/.test(recipient)
                 ? recipient

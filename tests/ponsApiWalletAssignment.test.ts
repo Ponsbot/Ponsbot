@@ -1,7 +1,8 @@
 import {afterEach,describe,expect,it,vi} from "vitest";
 import {beginWalletProvisioning,ensureWallet,finishWalletProvisioning,reserveWalletRequest} from "../convex/wallets";
 import {importReserve,signerBinding} from "../convex/ponsApiWallets";
-import {abandon,beginBudgetFallback,lease,leaseBudgetFallback,rejectUnverified,storeResult} from "../convex/ponsApiLaunches";
+import {abandon,advance,beginBudgetFallback,deferPausedSubmission,lease,leaseBudgetFallback,rejectUnverified,signerJob,storeResult,tick} from "../convex/ponsApiLaunches";
+import {getFunctionName} from "convex/server";
 
 type Row=Record<string,unknown>&{_id:string};
 function database(){
@@ -21,7 +22,7 @@ const invoke=<T=unknown>(fn:unknown,ctx:unknown,args:unknown):Promise<T>=>(fn as
 const address=`0x${"1".repeat(40)}`,second=`0x${"2".repeat(40)}`;
 const reserve={address,accountName:"ponsbot-api-0123456789abcdef-1",encryptedApiKey:"v1.abcdefgh.abcdefghijklmnop.abcdefgh",keyFingerprint:"a".repeat(64),apiVerifiedAt:Date.now()};
 const secret="synthetic-server-credential-".repeat(3);
-afterEach(()=>vi.unstubAllEnvs());
+afterEach(()=>{vi.unstubAllEnvs();vi.unstubAllGlobals();});
 async function setup(){const db=database();vi.stubEnv("WALLET_SIGNER_TOKEN",secret);
  await invoke(importReserve,{db},{...reserve,secret});
  await db.insert("xReplyUsers",{xUserId:"123",username:"alice",verified:true,walletStatus:"none",updatedAt:Date.now()});
@@ -124,6 +125,37 @@ describe("new user reserve assignment",()=>{
  });
 });
 describe("API job recovery and concurrency",()=>{
+ it("holds an unsent API job while execution is paused without spending retry attempts",async()=>{
+  vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","false");const db=database();
+  const id=await db.insert("ponsApiLaunches",{requestId:"r",status:"prepared",checks:0,nextCheckAt:0});
+  const runAction=vi.fn();const ctx={db,runQuery:vi.fn().mockResolvedValue({request:{ownerXUserId:"123",status:"simulating"},wallet:{address},job:await db.get(id)}),
+   runMutation:async(ref:Parameters<typeof getFunctionName>[0],args:unknown)=>{expect(getFunctionName(ref)).toBe("ponsApiLaunches:deferPausedSubmission");return invoke(deferPausedSubmission,{db},args);},runAction};
+  await invoke(tick,ctx,{requestId:"r"});expect(runAction).not.toHaveBeenCalled();
+  expect(await db.get(id)).toMatchObject({status:"prepared",checks:0});expect(Number((await db.get(id))?.nextCheckAt)).toBeGreaterThan(Date.now());
+  vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","true");expect(await invoke(deferPausedSubmission,{db},{requestId:"r"})).toBe(false);
+ });
+ it("refuses a new API job before preparation while execution is paused",async()=>{
+  vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","false");const ctx={runQuery:vi.fn().mockResolvedValue({request:{},job:null}),runMutation:vi.fn(),runAction:vi.fn(),storage:{store:vi.fn()}};
+  await invoke(advance,ctx,{requestId:"r"});
+  expect(ctx.runMutation).toHaveBeenCalledWith(expect.anything(),expect.objectContaining({status:"failed",diagnosticCode:"PONS_API_EXECUTION_PAUSED"}));
+  expect(ctx.runAction).not.toHaveBeenCalled();expect(ctx.storage.store).not.toHaveBeenCalled();
+ });
+ it("denies unsent payload release during pause but permits polling an existing remote job",async()=>{
+  vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","false");vi.stubEnv("WALLET_SIGNER_TOKEN",secret);
+  const job={status:"pending",payloadStorageId:"payload",payloadHash:"hash",remoteId:undefined as string|undefined};
+  const ctx={runQuery:vi.fn().mockResolvedValue({request:{ownerXUserId:"123"},job}),storage:{get:vi.fn().mockResolvedValue(new Blob(['{"name":"Example"}']))}};
+  await expect(invoke(signerJob,ctx,{secret,requestId:"r",ownerReference:"x:123"})).rejects.toThrow("PONS_API_EXECUTION_PAUSED");
+  expect(ctx.storage.get).not.toHaveBeenCalled();job.remoteId="lch_existing";
+  expect(await invoke(signerJob,ctx,{secret,requestId:"r",ownerReference:"x:123"})).toMatchObject({remoteId:"lch_existing",payloadHash:"hash"});
+ });
+ it("continues checking a submitted API job while execution is paused",async()=>{
+  vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","false");vi.stubEnv("WALLET_SIGNER_URL","https://signer.example");vi.stubEnv("WALLET_SIGNER_TOKEN",secret);vi.stubEnv("AUTOMATED_FEE_ENROLLMENT_SECRET",secret);
+  const db=database();const id=await db.insert("ponsApiLaunches",{requestId:"r",status:"pending",remoteId:"lch_existing",checks:1,nextCheckAt:0});
+  const fetchMock=vi.fn(async()=>new Response(JSON.stringify({state:"failed",code:"expired",remoteId:"lch_existing",remoteTerminal:true})));vi.stubGlobal("fetch",fetchMock);
+  const scheduler={runAfter:vi.fn()};const ctx={db,scheduler,runQuery:vi.fn().mockResolvedValue({request:{ownerXUserId:"123",status:"simulating"},wallet:{ownerXUserId:"123",address},job:await db.get(id)}),
+   runMutation:async(ref:Parameters<typeof getFunctionName>[0],args:unknown)=>{const name=getFunctionName(ref);if(name==="ponsApiLaunches:lease")return invoke(lease,{db},args);if(name==="ponsApiLaunches:storeResult")return invoke(storeResult,{db,scheduler},args);throw Error("Unexpected mutation "+name);}};
+  await invoke(tick,ctx,{requestId:"r"});expect(fetchMock).toHaveBeenCalledTimes(1);expect(await db.get(id)).toMatchObject({status:"failed",remoteId:"lch_existing"});
+ });
  async function budgetSetup(){
   const db=await setup();const walletId=await db.insert("cryptoWallets",{ownerXUserId:"123",address,status:"active",ponsApiReserveId:"reserve"});
   const requestId="x:budget:launch",result={state:"failed",code:"budget_exhausted",budgetRefusedBeforeSend:true};
@@ -193,5 +225,11 @@ describe("API job recovery and concurrency",()=>{
   const acquired=await invoke<{leaseUntil:number}>(lease,{db},{requestId:"r"});
   await invoke(storeResult,{db,scheduler},{requestId:"r",leaseUntil:acquired.leaseUntil,resultJson:JSON.stringify({state:"failed",code:"rate_limited",waitMs:45000})});
   expect(await db.query("ponsApiLaunches").first()).toMatchObject({status:"pending",remoteId:"lch_original"});expect(scheduler.runAfter.mock.calls[0][0]).toBeGreaterThanOrEqual(44000);
+ });
+ it.each([true,undefined])("finishes a known remote terminal transient-code failure (wire marker %s)",async remoteTerminal=>{
+  const db=database(),scheduler={runAfter:vi.fn()};const id=await db.insert("ponsApiLaunches",{requestId:"r",status:"pending",remoteId:"lch_original",leaseUntil:1,checks:2});
+  await invoke(storeResult,{db,scheduler},{requestId:"r",leaseUntil:1,resultJson:JSON.stringify({state:"failed",code:"sponsor_paused",remoteId:"lch_original",remoteTerminal})});
+  expect(await db.get(id)).toMatchObject({status:"failed",remoteId:"lch_original"});
+  expect(scheduler.runAfter.mock.calls[0][0]).toBe(0);
  });
 });

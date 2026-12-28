@@ -3,7 +3,7 @@ import { VERIFIED_LAUNCH_REQUIRED_MESSAGE } from "./launch-account-policy";
 
 // Portable wire type: Convex must not import the Node/Next signer module, even
 // through a type-only edge in its separate TypeScript project.
-export type ApiAdvanceResult = { remoteId?: string; state: "pending" | "confirmed" | "failed"; code?: string; waitMs?: number;
+export type ApiAdvanceResult = { remoteId?: string; state: "pending" | "confirmed" | "failed"; code?: string; waitMs?: number; remoteTerminal?: boolean;
   budgetRefusedBeforeSend?: boolean; tokenAddress?: string; transactionHash?: string; poolId?: string; positionId?: string; blockNumber?: string; imageUri?: string; pairToken?: string };
 
 export function canFundBudgetFallback(job: {status:string;errorCode?:string;checks:number;remoteId?:string}, result: ApiAdvanceResult) {
@@ -17,6 +17,7 @@ export function canFundBudgetFallback(job: {status:string;errorCode?:string;chec
 }
 
 export const LEGACY_FREE_LAUNCH_MESSAGE = "Only new Pons Bot wallets receive free launches. Send me a DM if you'd like to update your X account with a new wallet.";
+export const TRANSACTIONS_PAUSED_MESSAGE = "⏸️ Transactions are temporarily paused. Please try again later.";
 
 // These options need the existing wallet-funded contract workflow. Never omit
 // one or silently launch differently. Wallet-funded fallback is separately
@@ -27,6 +28,7 @@ export function apiLaunchCompatible(command: Extract<WalletCommand, { kind: "lau
 
 export function ponsApiFailureMessage(code: string) {
   switch (code) {
+    case "execution_paused": return TRANSACTIONS_PAUSED_MESSAGE;
     case "account_not_verified": return VERIFIED_LAUNCH_REQUIRED_MESSAGE;
     case "pair_not_approved": return "⚠️ Pons doesn’t currently support that pairing asset. Reply with a different pairing asset to continue your launch.";
     case "invalid_params": return "⚠️ Pons couldn't accept those launch details. Use a name of up to 32 letters, digits or single spaces, a ticker of up to 10 letters or digits, and an attached image, then reply with your corrected launch request.";

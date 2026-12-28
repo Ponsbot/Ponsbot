@@ -8,7 +8,8 @@ import { transactionMessage } from "./wallets";
 import type { WalletCommand } from "./walletCommands";
 import type { ApiAdvanceResult } from "../lib/pons-launch-api-policy";
 import { PONS_V3_FACTORY } from "../lib/pons-v3";
-import { isGuidedHelpPendingCommandKind, withGuidedHelpCompletion } from "../lib/guided-help-workflow";
+import { guidedHelpCommandKind, isGuidedHelpPendingCommandKind, withGuidedHelpCompletion } from "../lib/guided-help-workflow";
+import { guidedLaunchPairRecoveryState } from "../lib/guided-launch-workflow";
 import { launchAccountRejection } from "../lib/launch-account-policy";
 import { requireWalletNativeGas } from "../lib/wallet-native-gas";
 import { isGasResumePrompt } from "../lib/x-temporary-reply-policy";
@@ -31,6 +32,7 @@ export const signerJob = action({
     authorizePonsApiServer(args.secret);
     const {request,job} = await ctx.runQuery(internal.ponsApiLaunches.context,{requestId:args.requestId});
     if (!job || args.ownerReference !== `x:${request.ownerXUserId}` || ["failed","confirmed","review"].includes(job.status)) throw new Error("Invalid API launch job");
+    if (!job.remoteId && process.env.X_CRYPTO_EXECUTION_ENABLED !== "true") throw new Error("PONS_API_EXECUTION_PAUSED");
     const payload = await ctx.storage.get(job.payloadStorageId);
     if (!payload) throw new Error("API launch payload unavailable");
     return {payloadJson:await payload.text(),payloadHash:job.payloadHash,...(job.remoteId?{remoteId:job.remoteId}:{})};
@@ -71,7 +73,10 @@ export const storeResult = internalMutation({
     if(!job || job.leaseUntil!==args.leaseUntil || ["confirmed","failed","review"].includes(job.status))return;
     const result=JSON.parse(args.resultJson) as ApiAdvanceResult;
     const prior=job.resultJson?JSON.parse(job.resultJson) as ApiAdvanceResult:null;
-    const provisional=result.state==="failed" && apiRetryable(result.code||"")?"pending":result.state;
+    // HTTP/transport refusals may retry; a known upstream job's terminal result
+    // may not, even when its error code is normally considered transient.
+    const terminal = result.remoteTerminal === true || (result.state === "failed" && Boolean(result.remoteId));
+    const provisional=result.state==="failed" && !terminal && apiRetryable(result.code||"")?"pending":result.state;
     const ambiguousBudgetRefusal=result.code==="budget_exhausted" && !job.remoteId && !result.remoteId && job.checks>1;
     const status=ambiguousBudgetRefusal || (provisional==="pending" && job.checks>=240)?"review":provisional;
     const nextCheckAt=Date.now()+Math.max(job.checks>30?60_000:5000,Math.min(3600_000,result.waitMs||15_000));
@@ -89,6 +94,11 @@ export const advance = internalAction({
   handler:async(ctx,args):Promise<void>=>{
     let current=await ctx.runQuery(internal.ponsApiLaunches.context,{requestId:args.requestId});
     if(!current.job){
+      if (process.env.X_CRYPTO_EXECUTION_ENABLED !== "true") {
+        const message = ponsApiFailureMessage("execution_paused");
+        await ctx.runMutation(internal.wallets.updateWalletRequest, { requestId: args.requestId, status: "failed", finalMessage: message, safeError: message, diagnosticCode: "PONS_API_EXECUTION_PAUSED" });
+        return;
+      }
       const command=JSON.parse(current.request.normalizedJson) as Extract<WalletCommand,{kind:"launch"}>;
       if(!args.mediaUrl||!args.pairToken)throw new Error("PONS_API_IMAGE_REQUIRED");
       const prepared=await signerRequest<{payloadJson:string;payloadHash:string}>("/v1/launch-api/prepare",{
@@ -123,6 +133,9 @@ export const tick = internalAction({
     if(cancelled || revoked){
       await ctx.runMutation(internal.ponsApiLaunches.abandon,{requestId});return;
     }
+    // Never issue a new POST while execution is paused. Known remote jobs
+    // continue through GET polling and confirmation. No retry count is spent.
+    if (!job.remoteId && await ctx.runMutation(internal.ponsApiLaunches.deferPausedSubmission, { requestId })) return;
     // Track already submitted launches to completion, but never send a new
     // POST from an unverified account, including jobs queued before rollout.
     if(!job.remoteId && await ctx.runMutation(internal.ponsApiLaunches.rejectUnverified,{requestId})) {
@@ -134,6 +147,17 @@ export const tick = internalAction({
     try{result=await signerRequest<ApiAdvanceResult>("/v1/launch-api/advance",{requestId,ownerReference:`x:${wallet.ownerXUserId}`,walletRef:wallet.address},90_000);}
     catch{result={state:"pending",code:"NETWORK",waitMs:20_000};}
     await ctx.runMutation(internal.ponsApiLaunches.storeResult,{requestId,leaseUntil:acquired.leaseUntil,resultJson:JSON.stringify(result)});
+  },
+});
+
+export const deferPausedSubmission = internalMutation({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    if (process.env.X_CRYPTO_EXECUTION_ENABLED === "true") return false;
+    const job = await ctx.db.query("ponsApiLaunches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    if (!job || job.remoteId || ["confirmed", "failed", "review"].includes(job.status)) return false;
+    if ((job.leaseUntil || 0) <= Date.now()) await ctx.db.patch(job._id, { nextCheckAt: Date.now() + 60_000, updatedAt: Date.now() });
+    return true;
   },
 });
 
@@ -293,6 +317,7 @@ export const finish = internalAction({
     }else if(job.status==="failed"){
       const message=ponsApiFailureMessage(job.errorCode||"");
       await ctx.runMutation(internal.wallets.updateWalletRequest,{requestId,status:"failed",finalMessage:message,safeError:message,diagnosticCode:`PONS_API_${job.errorCode||"unavailable"}`});
+      if (job.errorCode === "pair_not_approved") await ctx.runMutation(internal.ponsApiLaunches.bindPairRecovery, { requestId });
     }else if(job.status==="review"){
       const message="⚠️ I couldn't verify the final outcome of this launch. I won't send another launch while its outcome is uncertain. Check your wallet's launch history before trying again.";
       await ctx.runMutation(internal.wallets.updateWalletRequest,{requestId,status:"rejected",finalMessage:message,safeError:message,diagnosticCode:"PONS_API_OUTCOME_UNCERTAIN"});
@@ -315,6 +340,25 @@ export const finish = internalAction({
       }
     }
     await ctx.runMutation(internal.ponsApiLaunches.markFinalized,{requestId});
+  },
+});
+
+export const bindPairRecovery = internalMutation({
+  args: { requestId: v.string() },
+  handler: async (ctx, { requestId }) => {
+    const job = await ctx.db.query("ponsApiLaunches").withIndex("by_request", q => q.eq("requestId", requestId)).unique();
+    const request = await ctx.db.query("walletRequests").withIndex("by_request_id", q => q.eq("requestId", requestId)).unique();
+    if (!job || job.status !== "failed" || job.errorCode !== "pair_not_approved" || job.fundedFallbackAt || job.finalizedAt
+      || !request || request.kind !== "launch" || (request.source || "x") !== "x" || request.ownerXUserId !== job.ownerXUserId
+      || /operator.cancel|operator_cancel|cancelled_by_operator/i.test(request.diagnosticCode || "")) return false;
+    const interaction = await ctx.db.query("xReplyInteractions").withIndex("by_post_id", q => q.eq("postId", request.sourcePostId)).unique();
+    if (!interaction || interaction.authorXUserId !== request.ownerXUserId || interaction.responsePostId || interaction.publicationQueued
+      || interaction.commandKind === "operator_cancelled") return false;
+    const command = JSON.parse(request.normalizedJson) as Extract<WalletCommand, {kind:"launch"}>;
+    const state = guidedLaunchPairRecoveryState(command, true, job.mediaUrl);
+    await ctx.db.patch(interaction._id, { status: "processing", commandKind: guidedHelpCommandKind("launch"),
+      guidedHelpStateJson: JSON.stringify(state), ...(job.mediaUrl ? {mediaUrl: job.mediaUrl} : {}), updatedAt: Date.now() });
+    return true;
   },
 });
 

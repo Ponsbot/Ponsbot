@@ -5,6 +5,9 @@ vi.mock("../lib/wallet-native-gas",async original=>({...await original<typeof im
 import * as jobs from "../convex/ponsApiLaunches";
 import {executeCommand,updateWalletRequest} from "../convex/wallets";
 import {ponsApiFailureMessage} from "../lib/pons-launch-api-policy";
+import {advanceGuidedLaunch,decodeGuidedLaunchState} from "../lib/guided-launch-workflow";
+import {guidedHelpContext,claimGuidedLaunchStep} from "../convex/xReplies";
+import {normalizeLaunchFeeOptions} from "../convex/walletCommands";
 
 type Row=Record<string,unknown>&{_id:string};
 function database(){
@@ -62,6 +65,33 @@ beforeEach(()=>{m.balance.mockReset().mockResolvedValue(10n**17n);});
 afterEach(()=>{vi.useRealTimers();vi.unstubAllEnvs();vi.unstubAllGlobals();});
 
 describe("budget fallback lifecycle",()=>{
+ it("binds an asynchronous pair rejection to a usable owner-only launch continuation",async()=>{
+  const t=await setup();await t.db.patch(t.jid,{errorCode:"pair_not_approved",resultJson:JSON.stringify({state:"failed",code:"pair_not_approved",remoteId:"lch_original",remoteTerminal:true})});
+  await invoke(jobs.finish,t.ctx,{requestId});
+  expect(t.enqueue).toHaveBeenCalledWith(expect.objectContaining({text:expect.stringContaining("Reply with a different pairing asset")}));
+  const interaction=await t.db.get(t.iid);const state=decodeGuidedLaunchState(String(interaction?.guidedHelpStateJson));
+  expect(state).toMatchObject({phase:"pair",explicitMentionAuthorized:true,draft:{name:"Example",symbol:"EXAMPLE",creatorTaxBps:250,nativeBuybackEnabled:true,imageUrl:"https://pbs.twimg.com/example.png"}});
+  await t.db.patch(t.iid,{responsePostId:"bot-pair-prompt",updatedAt:Date.now(),text:"@Ponsbotfamily launch Example $EXAMPLE"});
+  expect(await invoke(guidedHelpContext,{db:t.db},{ownerXUserId:owner,parentPostId:"bot-pair-prompt"})).toMatchObject({operation:"launch",allowed:true});
+  expect(await invoke(guidedHelpContext,{db:t.db},{ownerXUserId:"other",parentPostId:"bot-pair-prompt"})).toMatchObject({allowed:false});
+  expect(await invoke(claimGuidedLaunchStep,{db:t.db},{ownerXUserId:"other",parentPostId:"bot-pair-prompt",consumerPostId:"other-reply"})).toBe(false);
+  expect(await invoke(claimGuidedLaunchStep,{db:t.db},{ownerXUserId:owner,parentPostId:"bot-pair-prompt",consumerPostId:"reply"})).toBe(true);
+  expect(await invoke(claimGuidedLaunchStep,{db:t.db},{ownerXUserId:owner,parentPostId:"bot-pair-prompt",consumerPostId:"sibling"})).toBe(false);
+  let current=state!;
+  for(const value of ["USDG","no","no"]){const next=advanceGuidedLaunch(current,value);expect(next.kind).toBe("prompt");if(next.kind!=="prompt")throw Error("Expected launch continuation");current=next.state;}
+  const result=advanceGuidedLaunch(current,"confirm");expect(result.kind).toBe("execute");if(result.kind!=="execute")throw Error("Expected complete command");
+  expect(normalizeLaunchFeeOptions(result.command,result.commandText)).toMatchObject({kind:"launch",name:"Example",symbol:"EXAMPLE",pairToken:"USDG",creatorTaxBps:250,nativeBuybackEnabled:true});
+  expect(result.imageUrl).toBe("https://pbs.twimg.com/example.png");expect(t.execute).not.toHaveBeenCalled();
+ });
+ it.each(["wrong_owner","cancelled","published","finalized"])("does not reopen a %s API pairing chain",async reason=>{
+  const t=await setup();await t.db.patch(t.jid,{errorCode:"pair_not_approved"});
+  if(reason==="wrong_owner")await t.db.patch(t.iid,{authorXUserId:"other"});
+  if(reason==="cancelled")await t.db.patch(t.iid,{commandKind:"operator_cancelled"});
+  if(reason==="published")await t.db.patch(t.iid,{responsePostId:"already-posted"});
+  if(reason==="finalized")await t.db.patch(t.jid,{finalizedAt:Date.now()});
+  expect(await invoke(jobs.bindPairRecovery,t.ctx,{requestId})).toBe(false);
+  expect((await t.db.get(t.iid))?.guidedHelpStateJson).toBeUndefined();
+ });
  it.each(["budget_fallback","ordinary"])("executes the %s funded path without adding a vault or changing creator fees",async(mode)=>{
   vi.stubEnv("X_CRYPTO_EXECUTION_ENABLED","true");vi.stubEnv("WALLET_SIGNER_URL","https://signer.example");vi.stubEnv("WALLET_SIGNER_TOKEN","synthetic-token");
   vi.stubEnv("AUTOMATED_BUYBACK_BURN_ENABLED","true");vi.stubEnv("AUTOMATED_FEE_NEW_LAUNCH_ENROLLMENT_ENABLED","true");

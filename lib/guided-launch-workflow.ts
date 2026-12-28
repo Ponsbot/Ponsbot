@@ -39,6 +39,8 @@ type GuidedLaunchDraft = {
   feeRecipient?: string;
   holderFeeSharing?: boolean;
   selfBurnBps?: number;
+  creatorTaxBps?: number;
+  nativeBuybackEnabled?: boolean;
 };
 
 export type GuidedLaunchState = {
@@ -70,6 +72,8 @@ export function guidedLaunchPairRecoveryState(
       ...(command.feeRecipient ? { feeRecipient: command.feeRecipient } : {}),
       ...(command.holderFeeSharing ? { holderFeeSharing: true } : {}),
       ...(command.selfBurnBps !== undefined ? { selfBurnBps: command.selfBurnBps } : {}),
+      ...(command.creatorTaxBps !== undefined ? { creatorTaxBps: command.creatorTaxBps } : {}),
+      ...(command.nativeBuybackEnabled !== undefined ? { nativeBuybackEnabled: command.nativeBuybackEnabled } : {}),
     },
   };
 }
@@ -264,6 +268,8 @@ function launchCommand(state: GuidedLaunchState) {
     feeRecipient: state.draft.feeRecipient,
     holderFeeSharing: state.draft.holderFeeSharing,
     selfBurnBps: state.draft.selfBurnBps,
+    creatorTaxBps: state.draft.creatorTaxBps,
+    nativeBuybackEnabled: state.draft.nativeBuybackEnabled,
   };
   const command = validateStructuredWalletCommand(raw);
   return command?.kind === "launch" ? command : null;
@@ -283,6 +289,8 @@ function commandText(command: Extract<WalletCommand, { kind: "launch" }>) {
   if (command.feeRecipient) parts.push(`assign fees to ${command.feeRecipient}`);
   if (command.holderFeeSharing) parts.push("holder fee sharing");
   if (command.selfBurnBps !== undefined) parts.push(`assign ${command.selfBurnBps / 100}% of fees to buyback and burn`);
+  if (command.creatorTaxBps !== undefined) parts.push(`creator tax ${command.creatorTaxBps / 100}%`);
+  if (command.nativeBuybackEnabled) parts.push("enable native buyback");
   return parts.join(", ");
 }
 
@@ -301,6 +309,8 @@ function summary(state: GuidedLaunchState) {
     `Pair: ${d.pairToken || "ETH"}`,
     `Developer buy: ${d.devBuy ? `${d.devBuy.unit === "usd" ? "$" : ""}${d.devBuy.amount}${d.devBuy.unit === "eth" ? " ETH" : d.devBuy.unit === "pair" ? ` ${d.pairToken}` : ""}` : "None"}`,
     `Creator fees: ${d.holderFeeSharing ? "Shared with holders" : d.feeRecipient ? `Assigned to ${d.feeRecipient}` : d.selfBurnBps !== undefined ? `${d.selfBurnBps / 100}% of your share buys back and burns $${d.symbol}` : "Your Pons Bot wallet"}`,
+    ...(d.creatorTaxBps !== undefined ? [`Creator tax: ${d.creatorTaxBps / 100}%`] : []),
+    ...(d.nativeBuybackEnabled !== undefined ? [`Pons buyback: ${d.nativeBuybackEnabled ? "Enabled" : "Disabled"}`] : []),
     "",
     guidedLaunchPrompt("confirm"),
   ];

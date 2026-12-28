@@ -1,6 +1,6 @@
 import { tokenPattern } from "../lib/token-pattern";
 import { claimNewApiReserve, ownerApiReserve } from "./ponsApiWallets";
-import { apiLaunchCompatible, LEGACY_FREE_LAUNCH_MESSAGE } from "../lib/pons-launch-api-policy";
+import { apiLaunchCompatible, LEGACY_FREE_LAUNCH_MESSAGE, TRANSACTIONS_PAUSED_MESSAGE } from "../lib/pons-launch-api-policy";
 import { launchAccountRejection, VERIFIED_LAUNCH_REQUIRED_MESSAGE } from "../lib/launch-account-policy";
 import { newLaunchFeeRejection } from "../lib/new-launch-fee-policy";
 import { signerRequest as automatedFeeSignerRequest } from "./automatedFeeEngine";
@@ -48,6 +48,7 @@ import { canSkipUnsubmittedSweep, legacyClaimSigningKey, LEGACY_CLAIM_SUPERSEDED
 import { checkedCreatorEscrowTargets, creatorEscrowChildRequestId, storedCreatorEscrowTargets, type CreatorFeeClaimPlan } from "../lib/creator-escrow-claims";
 import { walletCanLaunch } from "../lib/wallet-launch-policy";
 import { reservedLaunchTickerMessage } from "../lib/special-launch-policy";
+import { newXLaunchRejection, xWalletProvisioningKind, X_WALLET_REQUIRED_MESSAGE } from "../lib/x-wallet-provisioning";
 import {
   addNormalizedAddressMatch,
   isAddressLiteral,
@@ -3865,20 +3866,6 @@ export const executeCommand = internalAction({
     if (grokFeeRejection) return { ok: false, message: grokFeeRejection };
     let wallet = userContext.wallet;
     try {
-      wallet ||= await ctx.runAction(internal.wallets.ensureWallet, {
-        xUserId: args.xUserId,
-        ...(command.kind === "launch" ? { forLaunch: true } : {}),
-      });
-    } catch (error) {
-      return { ok: false, message: safeFailure(error) };
-    }
-    if (!wallet || wallet.status !== "active")
-      return {
-        ok: false,
-        message:
-          "🔒 This wallet isn't available right now. Reply with the request again shortly.",
-      };
-    try {
       // Burn inquiries preserve their explicit ticker separately and validate
       // it in the inquiry handler, where failed matches can save a CA reply.
       if (command.kind !== "show_burned") command = await normalizeExplicitTickerContracts(ctx, command, args.text);
@@ -3897,10 +3884,19 @@ export const executeCommand = internalAction({
         message: reservedTickerMessage,
       };
     }
+    if (wallet && wallet.status !== "active") return {
+      ok: false, message: "🔒 This wallet isn't available right now. Reply with the request again shortly.",
+    };
+    if (command.kind === "show_burned" && !wallet && (args.source || "x") !== "x") {
+      try { wallet = await ctx.runAction(internal.wallets.ensureWallet, { xUserId: args.xUserId }); }
+      catch (error) { return { ok: false, message: safeFailure(error) }; }
+      if (!wallet) return { ok: false, message: "🔒 This wallet isn't available right now. Reply with the request again shortly." };
+    }
     if (command.kind === "show_burned") {
       try {
-        let token = await ctx.runQuery(internal.wallets.resolveKnownToken, { identifier: command.token, walletId: wallet._id });
+        let token = await ctx.runQuery(internal.wallets.resolveKnownToken, { identifier: command.token, ...(wallet ? { walletId: wallet._id } : {}) });
         if (!safeAddress(token)) {
+          if (!wallet) throw new Error("BURNED_TOKEN_UNRESOLVED");
           const held = await ctx.runAction(internal.wallets.resolveHeldTokenTicker, { walletId: wallet._id, ownerXUserId: args.xUserId, identifier: command.token });
           if (held.status === "ambiguous") throw new Error("WALLET_TICKER_AMBIGUOUS");
           if (held.status !== "found") throw new Error("BURNED_TOKEN_UNRESOLVED");
@@ -3925,6 +3921,45 @@ export const executeCommand = internalAction({
         return { ok: false, message };
       }
     }
+    // X information/errors must not consume a regular or sponsored identity.
+    // Other surfaces retain their established authenticated provisioning flow.
+    let preProvisionLimit: { allowed: boolean; count: number; remaining: number | null } | undefined;
+    if (!wallet && isValueMovingCommand(command) && !executionEnabled()) return { ok: false, message: TRANSACTIONS_PAUSED_MESSAGE };
+    if (!wallet && (args.source || "x") === "x") {
+      const kind = xWalletProvisioningKind(command);
+      if (kind === "none") return { ok: false, message: X_WALLET_REQUIRED_MESSAGE };
+      const nativeError = nativeTokenOperationError(command.kind, "token" in command ? command.token : undefined);
+      if (nativeError) return { ok: false, message: safeFailure(new Error(nativeError), command.kind) };
+      if (command.kind === "launch") {
+        const rejection = newXLaunchRejection(command, args.mediaUrl);
+        if (rejection) return { ok: false, message: rejection };
+        try {
+          // Validate pairing and artwork before permanently assigning a reserve.
+          await ctx.runMutation(internal.registry.ensureInitialized, {});
+          await ctx.runAction(internal.ponsV2.refreshRegistry, { identifier: command.pairToken, protocolVersion: 3 });
+          const config = await ctx.runQuery(internal.registry.runtimeConfig, {});
+          const pairToken = resolveLaunchPair(command.pairToken, config.pairs);
+          await signerRequest("/v1/launch-api/preflight", {
+            name: command.name, symbol: command.symbol, mediaUrl: args.mediaUrl!, pairToken,
+            creatorTaxBps: command.creatorTaxBps || 0, buybackEnabled: command.nativeBuybackEnabled || false,
+            socials: { website: command.website || "", twitter: command.twitter || "", telegram: command.telegram || "" },
+          }, 30_000);
+        } catch (error) { return { ok: false, message: safeFailure(error, command.kind) }; }
+        preProvisionLimit = await ctx.runMutation(internal.wallets.consumeWalletLimit, {
+          xUserId: args.xUserId, premium: isPremium(userContext.user.subscriptionType),
+        });
+        if (!preProvisionLimit.allowed) return { ok: false, message: "⏰ You've reached today's wallet action limit. It resets at 00:00 UTC, then you're ready to go again!" };
+      }
+    }
+    try {
+      wallet ||= await ctx.runAction(internal.wallets.ensureWallet, {
+        xUserId: args.xUserId,
+        ...(command.kind === "launch" ? { forLaunch: true } : {}),
+      });
+    } catch (error) { return { ok: false, message: safeFailure(error) }; }
+    if (!wallet || wallet.status !== "active") return {
+      ok: false, message: "🔒 This wallet isn't available right now. Reply with the request again shortly.",
+    };
     if (command.kind === "create_wallet" || command.kind === "show_wallet") {
       return {
         ok: true,
@@ -4198,7 +4233,7 @@ export const executeCommand = internalAction({
     if (isValueMovingCommand(command)) {
       const limit = reserved.retried
         ? { allowed: true, count: 0, remaining: null as number | null }
-        : await ctx.runMutation(internal.wallets.consumeWalletLimit, {
+        : preProvisionLimit || await ctx.runMutation(internal.wallets.consumeWalletLimit, {
             xUserId: args.xUserId,
             premium: isPremium(userContext.user.subscriptionType),
           });

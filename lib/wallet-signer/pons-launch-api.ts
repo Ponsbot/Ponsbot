@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import sharp from "sharp";
 import { ConvexHttpClient } from "convex/browser";
 import { makeFunctionReference } from "convex/server";
 import { decodeEventLog, parseAbi, zeroAddress, type Address } from "viem";
@@ -18,9 +19,11 @@ const payloadSchema = z.object({
   socials: z.object({ website: z.string().max(256), twitter: z.string().max(256), telegram: z.string().max(256) }).strict(),
   image_base64: z.string().min(4).max(7_000_000),
 }).strict();
-const prepareSchema = z.object({ ...ownerFields, name: z.string(), symbol: z.string(), mediaUrl: z.string(), pairToken: z.string(),
+const launchFields = { name: z.string(), symbol: z.string(), mediaUrl: z.string(), pairToken: z.string(),
   creatorTaxBps: z.number().int().min(0).max(1000).default(0), buybackEnabled: z.boolean().default(false),
-  socials: z.object({ website: z.string(), twitter: z.string(), telegram: z.string() }).strict() }).strict();
+  socials: z.object({ website: z.string(), twitter: z.string(), telegram: z.string() }).strict() };
+const preflightSchema = z.object(launchFields).strict();
+const prepareSchema = z.object({ ...ownerFields, ...launchFields }).strict();
 const advanceSchema = z.object({ ...ownerFields, requestId: z.string().min(4).max(180) }).strict();
 export async function validateApiReserve(input: unknown) {
   const record = z.object({address:z.string().regex(/^0x[\da-f]{40}$/i),accountName:z.string().regex(/^pons(?:bot)?-api-[a-f0-9]{16}-\d{1,3}$/),encryptedApiKey:z.string().max(600)}).strict().parse(input);
@@ -49,6 +52,17 @@ async function binding(input: { ownerReference: string; walletRef: string }) {
 }
 export async function prepareApiLaunch(input: unknown) {
   const request = prepareSchema.parse(input); await binding(request);
+  return buildApiPayload(request);
+}
+
+// Authenticated, read-only preparation. No owner binding, CDP wallet access,
+// API key, launch submission or reserve assignment is needed to reject bad art.
+export async function preflightApiLaunch(input: unknown) {
+  await buildApiPayload(preflightSchema.parse(input));
+  return { valid: true };
+}
+
+async function buildApiPayload(request: z.infer<typeof preflightSchema>) {
   if (!/^[\p{L}\p{N}]+(?: [\p{L}\p{N}]+)*$/u.test(request.name) || Array.from(request.name).length>32 || Buffer.byteLength(request.name)>64
     || !/^[\p{L}\p{N}]+$/u.test(request.symbol) || Array.from(request.symbol).length>10 || Buffer.byteLength(request.symbol)>16) throw new Error("PONS_API_INVALID_IDENTITY");
   if (request.pairToken !== "ETH" && !/^0x[\da-f]{40}$/i.test(request.pairToken)) throw new Error("PONS_API_INVALID_PAIR");
@@ -64,9 +78,26 @@ export async function prepareApiLaunch(input: unknown) {
   const jpeg = bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255;
   const webp = bytes.toString("ascii",0,4) === "RIFF" && bytes.toString("ascii",8,12) === "WEBP";
   if (!png && !jpeg && !webp) throw new Error("PONS_API_UNSUPPORTED_IMAGE");
+  let artwork: Buffer;
+  try {
+    const image = sharp(bytes, { limitInputPixels: 4096 * 4096, failOn: "error" });
+    const metadata = await image.metadata();
+    if (!metadata.width || !metadata.height || metadata.width > 4096 || metadata.height > 4096)
+      throw new Error("PONS_API_IMAGE_TOO_LARGE");
+    if (!["png", "jpeg", "webp"].includes(metadata.format || "") || (metadata.pages || 1) !== 1)
+      throw new Error("PONS_API_UNSUPPORTED_IMAGE");
+    // Force a complete decode, not only header parsing. Keep output bounded,
+    // strip metadata and use the same deterministic PNG in the saved payload.
+    artwork = await image.rotate().resize({ width: 1024, height: 1024, fit: "inside", withoutEnlargement: true }).png().toBuffer();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "";
+    if (message === "PONS_API_IMAGE_TOO_LARGE" || /pixel limit/i.test(message)) throw new Error("PONS_API_IMAGE_TOO_LARGE");
+    throw new Error("PONS_API_UNSUPPORTED_IMAGE");
+  }
+  if (artwork.length > 5 * 1024 * 1024) throw new Error("PONS_API_IMAGE_TOO_LARGE");
   const payload = payloadSchema.parse({ name: request.name, symbol: request.symbol.toUpperCase(),
     pair_token: /^0x0{40}$/i.test(request.pairToken) ? "ETH" : request.pairToken,
-    creator_tax_bps: request.creatorTaxBps, buyback_enabled: request.buybackEnabled, socials: request.socials, image_base64: bytes.toString("base64") });
+    creator_tax_bps: request.creatorTaxBps, buyback_enabled: request.buybackEnabled, socials: request.socials, image_base64: artwork.toString("base64") });
   const payloadJson = JSON.stringify(payload);
   return { payloadJson, payloadHash: createHash("sha256").update(payloadJson).digest("hex") };
 }
@@ -133,7 +164,7 @@ export async function advanceApiLaunch(input: unknown): Promise<ApiAdvanceResult
     try { return {...await verifyConfirmed(remote,payload,record.address),remoteId:remote.id, imageUri:remote.logo && /^https:\/\//.test(remote.logo) ? remote.logo : undefined}; }
     catch { return {state:"pending",remoteId:remote.id,code:"CONFIRMATION_UNVERIFIED",waitMs:30_000}; }
   }
-  if (["failed","expired"].includes(remote.status || "")) return {state:"failed",remoteId:remote.id,code:code || (remote.status === "expired" ? "expired" : "reverted"),
+  if (["failed","expired"].includes(remote.status || "")) return {state:"failed",remoteId:remote.id,remoteTerminal:true,code:code || (remote.status === "expired" ? "expired" : "reverted"),
     ...(job.remoteId && remote.status==="failed" && code==="budget_exhausted" && !remote.tx_hash && !remote.token
       ? {budgetRefusedBeforeSend:true} : {})};
   return {state:"pending",remoteId:remote.id,imageUri:remote.logo && /^https:\/\//.test(remote.logo) ? remote.logo : undefined,waitMs:Math.max(2000,Math.min(30_000,remote.poll_after_ms||5000))};
