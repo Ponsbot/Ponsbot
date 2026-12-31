@@ -1463,9 +1463,14 @@ async function resolveXRecipient(
   const owner = await ctx.runQuery(internal.wallets.getXUserAndWallet, {
     xUserId: user.id,
   });
-  const wallet = owner?.wallet;
+  // Receiving a transfer or creator-fee assignment is a wallet-founding event.
+  // No launch intent is passed: a new recipient gets a standard wallet and
+  // consumes no API reserve. Existing canonical wallets remain unchanged.
+  const wallet = owner?.wallet || await ctx.runAction(internal.wallets.ensureWallet, {
+    xUserId: user.id,
+  });
   if (!wallet?.address)
-    throw new Error("the recipient needs to ask Pons Bot to show their wallet first");
+    throw new Error("the recipient wallet could not be prepared");
   const bound = await ctx.runMutation(
     internal.xReplies.bindInteractionRecipient,
     {
@@ -2502,8 +2507,9 @@ export const retryInteraction = internalAction({
           });
           return;
         }
-        // Execution owns provisioning after validation. Never allocate here:
-        // parsed unknowns, reserved tickers and error-only requests reach here.
+        // Sender provisioning belongs to execution after validation. Only an
+        // explicit transfer/fee recipient may found a standard wallet below;
+        // informational requests and error-only sender paths cannot allocate.
         const recipient =
           intent.command.kind === "send" ||
           intent.command.kind === "buy_and_send" ||
@@ -2515,7 +2521,8 @@ export const retryInteraction = internalAction({
         const sender = recipient ? await ctx.runQuery(internal.wallets.getXUserAndWallet, { xUserId: current.user.xUserId }) : null;
         const recipientAddress =
           recipient && recipient.toLowerCase() !== "holders" && recipient !== "self"
-          && sender?.wallet
+          && sender?.wallet?.status === "active"
+          && process.env.X_CRYPTO_EXECUTION_ENABLED === "true"
             ? current.interaction.recipientAddress ||
               (/^0x[a-fA-F0-9]{40}$/.test(recipient)
                 ? recipient

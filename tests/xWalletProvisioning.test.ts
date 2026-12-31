@@ -112,9 +112,9 @@ describe("X wallet allocation boundary", () => {
   });
   it("keeps X lookup/draft handlers and pre-parse paths allocation-free", () => {
     const source=readFileSync(new URL("../convex/xReplies.ts",import.meta.url),"utf8");
-    // The only remaining ensureWallet in this module belongs to the separate
-    // authenticated terminal-recipient resolver, not the X retry handler.
-    expect(source.match(/internal\.wallets\.ensureWallet/g)).toHaveLength(1);
+    // Recipient transfers/fee assignments and the authenticated terminal
+    // recipient resolver may provision; drafts and the retry handler may not.
+    expect(source.match(/internal\.wallets\.ensureWallet/g)).toHaveLength(2);
     const retry=source.slice(source.indexOf("export const retryInteraction"),source.indexOf("export const publishLiquidityRecoveryOutcome"));
     expect(retry).not.toContain("internal.wallets.ensureWallet");
   });
